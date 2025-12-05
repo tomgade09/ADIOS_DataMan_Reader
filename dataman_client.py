@@ -47,8 +47,8 @@ def send_control_request(server_host, request, timeout=10.0):
     return json.loads(resp.decode("utf-8").strip())
 
 def receive_dataman_stream(server_host, stream_name, num_steps, checksum_method="crc32", timeout=15.0):
-    ad = adios2.ADIOS()
-    io = ad.DeclareIO("reader_" + stream_name)
+    ad = adios2.Adios()
+    io = ad.declare_io("reader_" + stream_name)
     io.SetEngine("DataMan")
     io.SetParameters({"IPAddress": server_host, "Port": str(DATAMAN_PORT)})
     reader = io.Open(stream_name, adios2.Mode.Read)

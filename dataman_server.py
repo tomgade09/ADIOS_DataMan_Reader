@@ -33,8 +33,8 @@ print(f"Starting dataman_server on control:{CONTROL_PORT}, dataman:{DATAMAN_PORT
 
 
 # -------------------- Global objects --------------------
-AD = adios2.ADIOS()
-IO_BP = AD.DeclareIO("bp_reader")  # BP reader IO
+AD = adios2.Adios()
+IO_BP = AD.declare_io("bp_reader")  # BP reader IO
 sem = threading.BoundedSemaphore(MAX_WORKERS)
 executor = ThreadPoolExecutor(max_workers=MAX_WORKERS)
 
