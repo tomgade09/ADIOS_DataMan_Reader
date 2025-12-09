@@ -6,18 +6,18 @@ Author: Tom Gade, University of Minnesota
 Date: 04 Dec 2025
 """
 
+import os
+import sys
 import adios2
 import socket
 import threading
 import json
-import os
 import traceback
 import uuid
 import numpy as np
 import zlib
 import hashlib
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
-import sys
 import time
 
 # -------------------- Configuration --------------------
@@ -63,7 +63,7 @@ def safe_open_bp(path: str):
             return open_files[path]
         if not os.path.exists(path):
             raise FileNotFoundError(f"BP file not found: {path}")
-        fh = IO_BP.Open(path, adios2.Mode.Read)
+        fh = IO_BP.open(path, adios2.engine.bindings.Read)
         open_files[path] = fh
         return fh
 
@@ -71,7 +71,7 @@ def close_all_files():
     with open_files_lock:
         for fh in open_files.values():
             try:
-                fh.Close()
+                fh.close()
             except Exception:
                 pass
         open_files.clear()
@@ -81,10 +81,13 @@ def get_writer(stream: str):
     with writers_lock:
         if stream in writers:
             return writers[stream]
-        io = AD.DeclareIO(f"dataman_{stream}")
-        io.SetEngine("DataMan")
-        io.SetParameters({"IPAddress": "0.0.0.0", "Port": str(DATAMAN_PORT)})
-        writer = io.Open(stream, adios2.Mode.Write)
+        io = AD.declare_io(f"dataman_{stream}")
+        io.set_engine("DataMan")
+        io.set_parameters({"IPAddress": "0.0.0.0", "Port": str(DATAMAN_PORT)})
+        try:
+            writer = io.open(stream, adios2.engine.bindings.Write)
+        except Exception as e:
+            print(e)
         writers[stream] = writer
         return writer
 
@@ -116,7 +119,7 @@ def handle_slice(path: str, variable: str, start: list, count: list, stream: str
     try:
         # Open BP file
         fh = safe_open_bp(path)
-        var = fh.InquireVariable(variable)
+        var = IO_BP.inquire_variable(variable)
         if var is None:
             # Send error step
             writer = get_writer(stream)
@@ -127,14 +130,17 @@ def handle_slice(path: str, variable: str, start: list, count: list, stream: str
             writer.EndStep()
             return False
         # Bounds check
-        shape = var.Shape()
+        shape = var.shape()
         if len(shape) != len(start) or len(shape) != len(count):
             raise ValueError(f"shape mismatch: var has {len(shape)} dims, request has {len(start)}")
         for dim, (s, c, dimlen) in enumerate(zip(start, count, shape)):
             if s < 0 or c <= 0 or (s + c) > dimlen:
                 raise ValueError(f"out of bounds on dim {dim}: start {s} count {c} dimlen {dimlen}")
-        var.SetSelection(adios2.Box(start, count))
-        data = fh.Get(var)
+        var.set_selection([start, count])
+        data = np.zeros((1, 73908), dtype=np.float64)
+        fh.get(var, data)
+        fh.perform_gets()
+
         # Compute checksum
         checksum = compute_checksum(data)
         # Persistent writer
@@ -279,7 +285,10 @@ def set_checksum_method(method: str):
 
 if __name__ == "__main__":
     try:
-        control_listener()
+        #control_listener()
+        stream = "client-" + uuid.uuid4().hex[:12]
+        tmp = handle_slice('E:\\circ_es_tf_normp_turb\\xgc.f3d.01000.bp', 'e_den', list([0,0]), list([1,73908]), stream, 0)
+        print(tmp)
     except KeyboardInterrupt:
         print("Shutting down")
         close_all_files()

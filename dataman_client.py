@@ -17,8 +17,9 @@ import numpy as np
 
 CONTROL_PORT = 50001
 DATAMAN_PORT = 50000
+DEFAULT_CKSUM = "none"
 
-def verify_checksum(data: np.ndarray, checksum: str, method="crc32"):
+def verify_checksum(data: np.ndarray, checksum: str, method=DEFAULT_CKSUM):
     if not checksum:
         return True
     if method=="crc32":
@@ -46,7 +47,7 @@ def send_control_request(server_host, request, timeout=10.0):
     s.close()
     return json.loads(resp.decode("utf-8").strip())
 
-def receive_dataman_stream(server_host, stream_name, num_steps, checksum_method="crc32", timeout=15.0):
+def receive_dataman_stream(server_host, stream_name, num_steps, checksum_method=DEFAULT_CKSUM, timeout=15.0):
     ad = adios2.Adios()
     io = ad.declare_io("reader_" + stream_name)
     io.SetEngine("DataMan")
@@ -85,7 +86,7 @@ def receive_dataman_stream(server_host, stream_name, num_steps, checksum_method=
     reader.Close()
     return results
 
-def request_slices(server_host, files, variables, starts=None, counts=None, timeout=30.0, checksum_method="none"):
+def request_slices(server_host, files, variables, starts=None, counts=None, timeout=30.0, checksum_method=DEFAULT_CKSUM):
     stream = "client-" + uuid.uuid4().hex[:12]
     request = {"stream": stream}
     if len(files)==1:
@@ -106,3 +107,13 @@ def request_slices(server_host, files, variables, starts=None, counts=None, time
     # receive DataMan steps
     results = receive_dataman_stream(server_host, stream, num_steps, checksum_method=checksum_method, timeout=timeout)
     return results
+
+
+
+# For debugging, remove later
+if __name__ == "__main__":
+    try:
+        tmp = request_slices('127.0.0.1', list('E:\\circ_es_tf_normp_turb\\xgc.f3d.01000.bp'), list('e_den'))
+        print(tmp)
+    except KeyboardInterrupt:
+        print("Shutting down")
