@@ -16,7 +16,7 @@ import hashlib
 import numpy as np
 
 CONTROL_PORT = 50001
-DATAMAN_PORT = 50000
+DATAMAN_PORT = 50002
 DEFAULT_CKSUM = "none"
 
 def verify_checksum(data: np.ndarray, checksum: str, method=DEFAULT_CKSUM):
@@ -50,17 +50,17 @@ def send_control_request(server_host, request, timeout=10.0):
 def receive_dataman_stream(server_host, stream_name, num_steps, checksum_method=DEFAULT_CKSUM, timeout=15.0):
     ad = adios2.Adios()
     io = ad.declare_io("reader_" + stream_name)
-    io.SetEngine("DataMan")
-    io.SetParameters({"IPAddress": server_host, "Port": str(DATAMAN_PORT)})
-    reader = io.Open(stream_name, adios2.Mode.Read)
+    io.set_engine("DataMan")
+    io.set_parameters({"IPAddress": server_host, "Port": str(DATAMAN_PORT)})
+    reader = io.open(stream_name, adios2.Mode.Read)
     results = []
     for _ in range(num_steps):
         start_time = time.time()
         while True:
-            s = reader.BeginStep(timeoutSeconds=1.0)
+            s = reader.begin_step(timeoutSeconds=1.0)
             if s == adios2.StepStatus.OK:
-                meta_var = io.InquireVariable("meta")
-                payload_var = io.InquireVariable("payload")
+                meta_var = io.inquire_variable("meta")
+                payload_var = io.inquire_variable("payload")
                 meta = reader.Get(meta_var)
                 data = reader.Get(payload_var)
                 reader.EndStep()
@@ -78,12 +78,12 @@ def receive_dataman_stream(server_host, stream_name, num_steps, checksum_method=
                 break
             elif s == adios2.StepStatus.NotReady:
                 if (time.time() - start_time) > timeout:
-                    reader.Close()
+                    reader.close()
                     raise TimeoutError("timeout waiting for DataMan step")
             else:
-                reader.Close()
+                reader.close()
                 raise RuntimeError("StepStatus error")
-    reader.Close()
+    reader.close()
     return results
 
 def request_slices(server_host, files, variables, starts=None, counts=None, timeout=30.0, checksum_method=DEFAULT_CKSUM):
@@ -92,8 +92,8 @@ def request_slices(server_host, files, variables, starts=None, counts=None, time
     if len(files)==1:
         request["file"] = files[0]
         request["variable"] = variables[0]
-        if starts: request["start"] = starts[0]
-        if counts: request["count"] = counts[0]
+        if starts: request["start"] = starts
+        if counts: request["count"] = counts
         num_steps = 1
     else:
         request["files"] = files
@@ -113,7 +113,7 @@ def request_slices(server_host, files, variables, starts=None, counts=None, time
 # For debugging, remove later
 if __name__ == "__main__":
     try:
-        tmp = request_slices('127.0.0.1', list('E:\\circ_es_tf_normp_turb\\xgc.f3d.01000.bp'), list('e_den'))
+        tmp = request_slices('127.0.0.1', ['E:\\circ_es_tf_normp_turb\\xgc.f3d.01000.bp'], ['e_den'], [0,0], [1,73908], 300)
         print(tmp)
     except KeyboardInterrupt:
         print("Shutting down")
