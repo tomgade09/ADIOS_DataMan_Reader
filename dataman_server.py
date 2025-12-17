@@ -8,6 +8,7 @@ Date: 04 Dec 2025
 
 import os
 import sys
+import re
 import adios2
 import socket
 import threading
@@ -25,80 +26,190 @@ CONTROL_HOST = "0.0.0.0"
 CONTROL_PORT = int(os.environ.get("DATAMAN_CONTROL_PORT", 50001))
 DATAMAN_PORT = int(os.environ.get("DATAMAN_PORT", 50002))
 MAX_WORKERS = int(os.environ.get("DATAMAN_MAX_WORKERS", 5))
-CHECKSUM_METHOD = os.environ.get("CHECKSUM_METHOD", "none").lower()  # md5, sha1, crc32, none
 RECV_BUF = 16 * 1024
 REQUEST_TIMEOUT = 300  # seconds
+DATAMAN_BUF = 128000000
+BASE_FOLDER = "/datasets/"  # name of base folder mounted to docker container
 
 print(f"Starting dataman_server on control:{CONTROL_PORT}, dataman:{DATAMAN_PORT}")
 
 
 # -------------------- Global objects --------------------
 AD = adios2.Adios()
-IO_BP = AD.declare_io("bp_reader")  # BP reader IO
+
 sem = threading.BoundedSemaphore(MAX_WORKERS)
 executor = ThreadPoolExecutor(max_workers=MAX_WORKERS)
 
+# Open files - each open file has associated with it: an ADIOS2 IO and Engine,
 open_files_lock = threading.Lock()
-open_files = {}  # path -> fh
+#open_files = {}  # path -> (fh, io)
+
+
 writers_lock = threading.Lock()
 writers = {}     # stream_name -> persistent DataMan writer object
 
 
 # -------------------- Utility functions --------------------
-def compute_checksum(data: np.ndarray) -> str:
+def compute_checksum(data: np.ndarray, checksum_method) -> str:
     """Compute checksum based on configured method."""
-    if CHECKSUM_METHOD == "crc32":
+    if checksum_method == "crc32":
         return format(zlib.crc32(data.tobytes()) & 0xFFFFFFFF, '08x')
-    elif CHECKSUM_METHOD == "md5":
+    elif checksum_method == "md5":
         return hashlib.md5(data.tobytes()).hexdigest()
-    elif CHECKSUM_METHOD == "sha1":
+    elif checksum_method == "sha1":
         return hashlib.sha1(data.tobytes()).hexdigest()
     else:
         return ""  # none
 
-def safe_open_bp(path: str):
+def safe_open_bp(path: str, stream: str):
     """Open a BP file for read and cache the handle."""
-    with open_files_lock:
-        if path in open_files:
-            return open_files[path]
-        if not os.path.exists(path):
-            raise FileNotFoundError(f"BP file not found: {path}")
-        fh = IO_BP.open(path, adios2.engine.bindings.Read)
-        open_files[path] = fh
-        return fh
+    try:
+        with open_files_lock:
+            if not os.path.exists(path):
+                raise FileNotFoundError(f"dataman_server:safe_open_bp:  BP file not found: {path}")
+            io = AD.declare_io(path + stream)
+            en = io.open(path, adios2.Mode.Read)
+            return io, en
+    except Exception as e:
+        raise RuntimeError(f"dataman_server:safe_open_bp:  Error opening file: {e}")
 
-def close_all_files():
-    with open_files_lock:
-        for fh in open_files.values():
-            try:
-                fh.close()
-            except Exception:
-                pass
-        open_files.clear()
+#def get_writer(stream: str):
+#    """Get or create persistent DataMan writer for a stream."""
+#    with writers_lock:
+#        if stream in writers:
+#            return writers[stream][0], writers[stream][1]
+#        io = AD.declare_io(f"dataman_{stream}")
+#        io.set_engine("DataMan")
+#        io.set_parameters({"IPAddress": "0.0.0.0",
+#                           "Port": str(DATAMAN_PORT),
+#                           "Timeout": "5",
+#                           "RendezvousReaderCount": "0"})
+#        try:
+#            en = io.open(stream, adios2.Mode.Write)
+#        except Exception as e:
+#            print(e)
+#            raise
+#        writers[stream] = (io, en)
+#        return io, en
 
-def get_writer(stream: str):
-    """Get or create persistent DataMan writer for a stream."""
-    with writers_lock:
-        if stream in writers:
-            return writers[stream]
-        io = AD.declare_io(f"dataman_{stream}")
-        io.set_engine("DataMan")
-        io.set_parameters({"IPAddress": "0.0.0.0", "Port": str(DATAMAN_PORT), "Timeout": "5"})
-        try:
-            writer = io.open(stream, adios2.Mode.Write)
-        except Exception as e:
-            print(e)
-        writers[stream] = writer
-        return writer
+#def close_writer(name: str = None):
+#    with writers_lock:
+#        if name is None:
+#            for (io,writer) in writers.values():
+#                try:
+#                    writer.close()
+#                    AD.remove_io(io._name)
+#                except Exception:
+#                    pass
+#            writers.clear()
+#        else:
+#            try:
+#                io, en = writers.pop(name)
+#                en.close()
+#                AD.remove_io(io._name)
+#            except Exception as e:
+#                print(f"dataman_server:close_writer:  Failed to close writer {name}")
 
-def close_all_writers():
-    with writers_lock:
-        for writer in writers.values():
-            try:
-                writer.Close()
-            except Exception:
-                pass
-        writers.clear()
+def get_num_chunks(file: str, variable: str, cast_to: str = ""):
+    io, en = safe_open_bp(file, uuid.uuid4().hex[:12])
+    en.begin_step()
+    var = io.inquire_variable(variable)
+
+    size = 1
+    var_t = var.type() if cast_to == "" else cast_to
+    match var_t:
+        case "double":
+            size *= 8
+        case "float":
+            size *= 4
+        case "int64_t":
+            size *= 8
+        case "int32_t":
+            size *= 4
+        case _: # catch all - if we can't detect type, assume an upper limit of 8 bytes per data thing
+            size *= 8
+
+    for dim in var.shape():
+        size *= dim
+
+    if size > DATAMAN_BUF:
+        raise ValueError(f"dataman_server:get_num_chunks:  data size too large for dataman buffer size: {DATAMAN_BUF}")
+
+    en.end_step()
+    en.close()
+    AD.remove_io(io._name)
+    io = None
+    en = None
+
+    return 1
+
+#def write_to_stream(io: adios2.IO, writer: adios2.Engine, meta: dict, data=None):
+#    writer.begin_step()
+
+#    mv = io.inquire_variable("meta")
+#    if mv is None:
+#        mv = io.define_variable("meta", json.dumps(meta), [])
+#    writer.put(mv, json.dumps(meta))
+
+#    # TODO: Need to adjust for type - strings, char array, ints, doubles, floats, bools, etc
+#    if data is not None:  # data array is already sized to pass the entire thing - only requested slice is read from the BP
+#        count = data.shape
+#        payload_var = io.inquire_variable("payload")
+#        if payload_var is not None:
+#            io.remove_variable("payload")
+#        payload_var = io.define_variable("payload", data, shape=count)
+#        payload_var.set_selection([[0]*len(count), count])
+#        writer.put(payload_var, data)
+
+#    writer.end_step()
+
+def get_available_variables(file):
+    # Want temp reader since we use begin step
+    io, eng = safe_open_bp(file, uuid.uuid4().hex[:12])
+    eng.begin_step()
+    variables = io.available_variables()
+    eng.end_step()
+
+    eng.close()
+    AD.remove_io(io._name)
+    io = None     # destroy instances
+    eng = None
+
+    return variables  # leave as strings - we'll cast on client
+
+def map_adios_type_to_numpy(adios_type: str):
+    match adios_type:
+        case "double":
+            np_type = np.float64
+        case "float":
+            np_type = np.float32
+        case "int64_t":
+            np_type = np.int64
+        case "uint64_t":
+            np_type = np.uint64
+        case "int32_t":
+            np_type = np.int32
+        case "uint32_t":
+            np_type = np.uint32
+        case "int16_t":
+            np_type = np.int16
+        case "uint16_t":
+            np_type = np.uint16
+        case "int8_t":
+            np_type = np.int8
+        case "uint8_t":
+            np_type = np.uint8
+        case "complex_float":
+            np_type = np.complex64
+        case "complex_double":
+            np_type = np.complex128
+        case "string":
+            np_type = str
+        case _:
+            print(f"dataman_server:map_adios_type_to_numpy:  Warning: unknown adios_type: {adios_type}.  Using double")
+            np_type = np.float64
+
+    return np_type
 
 
 # -------------------- Request handling --------------------
@@ -106,127 +217,164 @@ def validate_request(req):
     """Basic validation for required fields."""
     if not isinstance(req, dict):
         return False, "request must be a dict"
-    required = ["stream"]
-    if "files" not in req and "file" not in req:
-        return False, "must provide 'file' or 'files'"
+    required = ["stream", "file"]
     for r in required:
         if r not in req:
             return False, f"missing field '{r}'"
-    return True, ""
+    return True, f"Request validated.  Processing."
 
-def handle_slice(path: str, variable: str, start: list, count: list, stream: str, seqnum: int):
+def handle_variable(path: str, variable: str, start: list, count: list, stream: str, checksum_method: str, cast_to: str = None):
     """Read a slice from a BP file and write a DataMan step."""
     try:
-        # Open BP file
-        fh = safe_open_bp(path)
-        var = IO_BP.inquire_variable(variable)
+        # ---- Step 1: Open BP file ----
+        file_io, file_en = safe_open_bp(path, stream)    # ret: File engine, IO
+        #stream_io, writer_en = get_writer(stream)       # ret: Dataman stream engine, IO
+
+        var = file_io.inquire_variable(variable)
+        cast_to = map_adios_type_to_numpy(cast_to if cast_to is not None else var.type())
         if var is None:
-            # Send error step
-            writer = get_writer(stream)
-            writer.BeginStep()
-            meta = {"status":"error", "message":f"variable {variable} not found", "sequence": seqnum}
-            mv = writer.DefineVariable("meta", json.dumps(meta), [])
-            writer.Put(mv, json.dumps(meta))
-            writer.EndStep()
-            return False
-        # Bounds check
+            raise RuntimeError(f"dataman_server:handle_slice:  Variable {variable} not found in file: {path}")
+
+        if start is None:
+            start = [0]*len(var.shape())
+        if count is None:
+            count = var.shape()
+
+        # ---- Step 2: Iterate through all available "steps" in file on disk, read to array ----
         shape = var.shape()
+        # multiple timesteps, variable 1D case: caller specifies 1D count and start - cannot slice out different elements from each step
+        # if caller doesn't specify enough start or count locations to match number of dims of shape
         if len(shape) != len(start) or len(shape) != len(count):
-            raise ValueError(f"shape mismatch: var has {len(shape)} dims, request has {len(start)}")
+            raise ValueError(f"dataman_server:handle_slice:  Shape mismatch: var has {len(shape)} dims, num steps {file_en.steps()}, request has {len(start)}")
         for dim, (s, c, dimlen) in enumerate(zip(start, count, shape)):
             if s < 0 or c <= 0 or (s + c) > dimlen:
-                raise ValueError(f"out of bounds on dim {dim}: start {s} count {c} dimlen {dimlen}")
-        var.set_selection([start, count])
-        data = np.zeros(tuple(shape), dtype=np.float64)
-        fh.get(var, data)
-        fh.perform_gets()
+                raise ValueError(f"dataman_server:handle_slice:  Out of bounds on dim {dim}: start {s} count {c} dimlen {dimlen}")
+
+        data_list = []
+
+        while True:  # For some reason, can't count on the returned value from .steps() - it's not accurate - need to read until fail
+            s = file_en.begin_step(adios2.StepMode.Read, 0.0)
+            if s != adios2.StepStatus.OK:
+                break
+
+            if cast_to is not str:
+                var.set_selection([start, count])
+                tmp = np.zeros(tuple(count), dtype=map_adios_type_to_numpy(var.type()))  # read in original data format, cast below
+            else:
+                tmp = str
+
+            file_en.get(var, tmp)
+            file_en.perform_gets()
+            file_en.end_step()
+
+            data_list.append(tmp)
+
+        if cast_to is not str:
+            data = np.zeros(data_list[0].shape + (len(data_list),), dtype=cast_to)
+            for ii in range(len(data_list)):
+                data[:, ii] = data_list[ii].astype(cast_to)
+        else:
+            data = data_list
 
         # Compute checksum
-        checksum = compute_checksum(data)
-        # Persistent writer
-        writer = get_writer(stream)
-        # Handshake step if seqnum==0
-        if seqnum == 0:
-            writer.BeginStep()
-            meta_handshake = {
-                "status":"ready",
-                "variable":variable,
-                "shape":list(data.shape),
-                "dtype":str(data.dtype),
-                "sequence":seqnum,
-                "checksum":checksum
-            }
-            mv = writer.DefineVariable("meta", json.dumps(meta_handshake), [])
-            writer.Put(mv, json.dumps(meta_handshake))
-            writer.EndStep()
-        # Actual data step
-        writer.BeginStep()
-        wvar = writer.DefineVariable("payload", data, [])
-        writer.Put(wvar, data)
+        checksum = compute_checksum(data, checksum_method)
+
+
+        # ---- Step 3: Write to stream ----
+        stream_io = AD.declare_io(f"dataman_{stream}")
+        stream_io.set_engine("DataMan")
+        stream_io.set_parameters({"IPAddress": "0.0.0.0",
+                                  "Port": str(DATAMAN_PORT),
+                                  "Timeout": "5",
+                                  "RendezvousReaderCount": "0"})
+
         meta_step = {
             "status":"ok",
             "variable":variable,
-            "sequence":seqnum,
             "shape":list(data.shape),
             "dtype":str(data.dtype),
+            "adios_type":str(var.type()),
             "checksum":checksum
         }
-        mv = writer.DefineVariable("meta", json.dumps(meta_step), [])
-        writer.Put(mv, json.dumps(meta_step))
-        writer.EndStep()
+        write_to_stream(stream_io, writer_en, meta_step, data)
+
+        file_en.close()
+        AD.remove_io(file_io._name)
+        file_en = None
+        file_io = None
+
         return True
     except Exception as e:
         # Send error step
         try:
-            writer = get_writer(stream)
-            writer.BeginStep()
-            meta_err = {"status":"error","message":str(e),"sequence":seqnum}
-            mv = writer.DefineVariable("meta", json.dumps(meta_err), [])
-            writer.Put(mv, json.dumps(meta_err))
-            writer.EndStep()
+            writer, io = get_writer(stream)
+            meta_err = {"status":"error","message":str(e)}
+            write_to_stream(writer, io, meta_err)
         except Exception:
             pass
         return False
 
 def handle_request(req):
-    """Process a full request with batch files/timesteps."""
+    """Process a full request with batch files/timesteps.  Assumes request is valid - this is the caller's responsibility"""
     try:
-        valid, msg = validate_request(req)
-        if not valid:
-            return {"status":"error","msg":msg}
         stream = req["stream"]
-        seqnum = 0
-        if "file" in req:
-            files = [req["file"]]
-            starts = [req.get("start",[])]
-            counts = [req.get("count",[])]
-        else:
-            files = req["files"]
-            starts = req.get("starts",[[]]*len(files))
-            counts = req.get("counts",[[]]*len(files))
-        variables = req.get("variables",[None]*len(files))
-        for i, file_path in enumerate(files):
-            var = variables[i] if variables[i] else req.get("variable")
-            start = starts[i] if starts[i] else []
-            count = counts[i] if counts[i] else []
-            success = handle_slice(file_path, var, start, count, stream, seqnum)
-            seqnum += 1
-        return {"status":"ok","msg":"slices written"}
+
+        file = req["file"]
+        # TODO: uncomment these below lines, or sanitize inputs better
+        #file = re.sub(r"\\", "/", file)
+        #file = re.sub(r"[a-zA-Z]:/", BASE_FOLDER, file)
+        # Attempt to recover from file not found - linux-esque fnames may have up to one invalid folder appended to the front
+        #if not os.path.exists(file):         # checking the modified name is not done here - read will fail later on and be handled appropriately
+        #    dir, fname = os.path.split(file)
+        #    if not os.path.exists(dir):
+        #        dir = dir.split('/')[2:]     # assumes leading forward slash
+        #        delim = '/'
+        #        file = BASE_FOLDER + '/' + delim.join(dir) + file
+        #    else:
+        #        pass # if base dir is correct, caller passed a wrong file name
+
+        starts = req.get("start",None)  # start at 0 if starts is None
+        counts = req.get("count",None)  # count is set to [len(dim)] if counts in None
+
+        variables = req.get("variables",None)  # reads all variables if set to None
+        if variables is None:
+            variables = list(get_available_variables(file).keys())
+        elif variables[0] == "file_metadata":
+            writer, io = get_writer(stream)
+            write_to_stream(io, writer, get_available_variables(file))
+            return True
+        elif variables[0] == "close_writer":
+            close_writer(stream)
+            return True
+
+        checksum_method = req.get("checksum_method","none")
+        cast_to = req.get("cast_to",None)
+
+        for iv, variable in zip(range(len(variables)), variables):
+            get_num_chunks(file, variable)  # for now, just checks that the variable all fits in the buffer - throws exception if not
+            success = handle_variable(file, variable, starts[iv], counts[iv], stream, checksum_method, cast_to)
+            if not success:
+                return {"status":"error", "message":f"Failure reading variable {variable}"}
+
+        return {"status":"ok","message":"slices written"}
     except Exception as e:
-        return {"status":"error","msg":str(e)}
+        return {"status":"error","message":str(e)}
 
 
 # -------------------- Control TCP listener --------------------
 def handle_control_connection(conn, addr):
+    # ---- Step 0: Acquire semaphore ----
     acquired = sem.acquire(timeout=10)
     if not acquired:
         try:
-            resp = {"status":"error","msg":"server busy"}
+            resp = {"status":"error","message":"server busy"}
             conn.sendall((json.dumps(resp)+"\n").encode("utf-8"))
         except Exception:
             pass
         conn.close()
         return
+
+    # ---- Step 1: Receive Request ----
     try:
         data = b""
         conn.settimeout(5.0)
@@ -237,20 +385,34 @@ def handle_control_connection(conn, addr):
             data += chunk
             if b"\n" in chunk:
                 break
+
+        # ---- Step 2: Validate Request and Ack ----
         s = data.decode("utf-8").strip()
         if not s:
             raise ValueError("empty request")
+
         req = json.loads(s)
+
+        valid, msg = validate_request(req)
+        if not valid:
+            resp = {"status":"error","message":msg}
+            conn.sendall((json.dumps(resp)+"\n").encode("utf-8"))
+            return
+        else:
+            resp = {"status":"ok","message":msg}
+            conn.sendall((json.dumps(resp)+"\n").encode("utf-8"))
+
+        # ---- Step 3: Handle Request ----
         future = executor.submit(handle_request, req)
         try:
             result = future.result(timeout=REQUEST_TIMEOUT)
             conn.sendall((json.dumps(result)+"\n").encode("utf-8"))
         except TimeoutError:
             future.cancel()
-            resp = {"status":"error","msg":"request timed out"}
+            resp = {"status":"error","message":"request timed out"}
             conn.sendall((json.dumps(resp)+"\n").encode("utf-8"))
         except Exception as e:
-            resp = {"status":"error","msg":str(e)}
+            resp = {"status":"error","message":str(e)}
             conn.sendall((json.dumps(resp)+"\n").encode("utf-8"))
     finally:
         try:
@@ -272,25 +434,13 @@ def control_listener():
             t.start()
     finally:
         s.close()
-        close_all_files()
-        close_all_writers()
+        close_writer()
 
-def set_checksum_method(method: str):
-    """Set global checksum method dynamically."""
-    global CHECKSUM_METHOD
-    if method.lower() in ["crc32","md5","sha1","none"]:
-        CHECKSUM_METHOD = method.lower()
-    else:
-        raise ValueError("Invalid checksum method, choose crc32, md5, sha1, none")
 
 if __name__ == "__main__":
     try:
         control_listener()
-        stream = "client-" + uuid.uuid4().hex[:12]
-        tmp = handle_slice('E:\\circ_es_tf_normp_turb\\xgc.f3d.01000.bp', 'e_den', list([0,0]), list([1,73908]), stream, 0)
-        print(tmp)
     except KeyboardInterrupt:
         print("Shutting down")
-        close_all_files()
-        close_all_writers()
+        close_writer()
         executor.shutdown(wait=True)
