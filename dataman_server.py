@@ -73,6 +73,8 @@ def safe_open_bp(path: str, stream: str):
         raise RuntimeError(f"dataman_server:safe_open_bp:  Error opening file: {e}")
 
 def safe_close_bp(io: adios2.IO, en: adios2.Engine):
+    print(f"dataman_server:safe_close_bp:  Closed BP file")
+
     en.close()
     AD.remove_io(io._name)
     io = None  # Want to destroy instances here so the destructors are called in C++
@@ -129,13 +131,12 @@ def write_to_stream(conn, io: adios2.IO, meta: dict, varnames: list = None, data
     except:
         pass
 
+    varmeta = io.define_variable("meta", meta)
+    if isdata:
+        var = []
+        for varname, vardata in zip(varnames, data):
+            var.append(io.define_variable(varname, vardata, vardata.shape, [0] * len(vardata.shape), vardata.shape, True))
     try:
-        varmeta = io.define_variable("meta", meta)
-        if isdata:
-            var = []
-            for varname, vardata in zip(varnames, data):
-                var.append(io.define_variable(varname, vardata, vardata.shape, [0]*len(vardata.shape), vardata.shape, True))
-
         if conn is not None:
             conn.sendall((json.dumps({"status": "ok", "message": "writer ready"}) + "\n").encode("utf-8"))  # Send ACK - now the writer is ready
         with adios2.Stream(io, io._name, "w") as stream:
@@ -145,10 +146,10 @@ def write_to_stream(conn, io: adios2.IO, meta: dict, varnames: list = None, data
                 if isdata:
                     for v, vardata in zip(var, data):
                         stream.write(v, vardata)
-
-        return
     except Exception as e:
         print(e)
+
+    return
 
 
 def read_from_file(fname: str, varname: str, cast_to, start = None, count = None):
@@ -183,9 +184,29 @@ def read_from_file(fname: str, varname: str, cast_to, start = None, count = None
 
     # Post process data, if not string
     if not isinstance(data_list[0], str):
-        data = np.zeros(data_list[0].shape + (len(data_list),), dtype=cast_to)
-        for id in range(len(data_list)):
-            data[:,:,id] = data_list[id]
+        shp = data_list[0].shape
+        if len(data_list) > 1:   # multiple steps per variable per file - treat as column-wise data
+            if (len(shp) == 2 and shp[1] > 1) or len(shp) > 2:
+                print(f"dataman_server:read_from_file:  WARNING: var {varname} in file {file} has unexpected shape.  Only one 1D slice per step in file will be added to dataset.")
+            shp = shp[0] + (len(data_list),1,) if len(shp) > 1 else shp
+            data = np.zeros(shp, dtype=cast_to)
+            for idat in range(len(data_list)):
+                data[:,idat,0] = data_list[idat]
+        else:
+            if (len(shp) == 3 and shp[2] > 1) or (len(shp) > 3):
+                print(f"dataman_server:read_from_file:  WARNING: var {varname} in file {file} has unexpected shape.  Only one 2D slice will be added to dataset.")
+            shp = (1,) if len(shp) == 0 else shp
+            shp = shp + (1,) if len(shp) == 1 else shp  # make sure array is len 2
+            shp = shp[0:1] if len(shp) > 2 else shp
+            shp = shp + (1,)
+            data = np.zeros(shp, dtype=cast_to)
+            if len(data_list[0].shape) > 1:
+                data[:,:,0] = data_list[0]
+            elif len(data_list[0].shape) == 1:
+                data[:,0,0] = data_list[0]
+            else:
+                data[0,0,0] = data_list[0]
+
         return data
     else:
         return data_list
@@ -261,9 +282,10 @@ def handle_request(req, conn):
 
         stream = req["stream"]
         file = req["file"]    # It is the caller's responsibility to request BASE_FOLDER or know it in advance - this file loc must be right
-        variables = req.get("variables", None)  # reads all variables if set to None
-        if variables is None:
-            variables = list(get_available_variables(file).keys())
+        variables = req.get("variables", [""])  # reads all variables if set to None
+        if variables == [""]:
+            #variables = list(get_available_variables(file).keys())
+            raise ValueError("dataman_server:handle_request:  Variables cannot be empty")
 
         starts = req.get("start",[None]*len(variables))  # start at 0 if starts is None
         counts = req.get("count",[None]*len(variables))  # count is set to [len(dim)] if counts in None
@@ -311,13 +333,13 @@ def handle_control_connection(conn, addr):
     # ---- Step 1: Receive Request ----
     try:
         data = b""
-        conn.settimeout(5.0)
+        conn.settimeout(10.0)
         while True:
             chunk = conn.recv(RECV_BUF)
             if not chunk:
                 break
             data += chunk
-            if b"\n" in chunk:
+            if b"\n" in data:
                 break
 
         # ---- Step 2: Validate Request and Ack ----
@@ -353,15 +375,15 @@ def handle_control_connection(conn, addr):
         future = executor.submit(handle_request, req, conn)
         try:
             result = future.result(timeout=REQUEST_TIMEOUT)
-            #conn.sendall((json.dumps(result)+"\n").encode("utf-8"))    # TODO: decide if I want to implement this - client isn't listening for this anymore, after a successful ack above
+            conn.sendall((json.dumps(result)+"\n").encode("utf-8"))
         except TimeoutError:
             future.cancel()
             resp = {"status":"error","message":"request timed out"}
-            #conn.sendall((json.dumps(resp)+"\n").encode("utf-8"))
+            conn.sendall((json.dumps(resp)+"\n").encode("utf-8"))
         except Exception as e:
             resp = {"status":"error","message":str(e)}
             print(e)
-            #conn.sendall((json.dumps(resp)+"\n").encode("utf-8"))
+            conn.sendall((json.dumps(resp)+"\n").encode("utf-8"))
     finally:
         try:
             conn.close()

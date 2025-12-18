@@ -22,7 +22,8 @@ CONTROL_PORT = int(os.environ.get("DATAMAN_CONTROL_PORT", 50001))
 DATAMAN_PORT = int(os.environ.get("DATAMAN_PORT", 50002))
 DEFAULT_CKSUM = "none"
 STREAM_UUID = "client-" + uuid.uuid4().hex[:12]
-DEBUG = True
+RECV_BUF = 16 * 1024
+DEBUG = False
 
 def safe_close(ad: adios2.Adios, io: adios2.IO, eng: adios2.Engine):
     try:
@@ -54,11 +55,11 @@ def send_control_request(server_host, request, timeout=10.0):
     s.sendall(data)
     resp = b""
     while True:
-        chunk = s.recv(4096)
+        chunk = s.recv(RECV_BUF)
         if not chunk:
             break
         resp += chunk
-        if b"\n" in chunk:
+        if b"\n" in resp:
             break
     s.close()
     return json.loads(resp.decode("utf-8").strip())
@@ -106,7 +107,7 @@ def request_file_data(ad, stream, server_host, file, variables, start = None, co
 
     if not isinstance(file, str):
         raise TypeError("dataman_client:request_files_data:  Request error: file must be a string")
-    if not isinstance(variables, list):
+    if not isinstance(variables, list) and variables is not None:
         raise TypeError("dataman_client:request_files_data:  Request error: variables must be a list or string")
 
     request = {"stream": stream}
@@ -118,9 +119,12 @@ def request_file_data(ad, stream, server_host, file, variables, start = None, co
     request["checksum"] = checksum_method
     if cast_to: request["cast_to"] = cast_to
 
-    ack = send_control_request(server_host, request, timeout=timeout)
-    if ack.get("status") != "ok":
-        raise RuntimeError("dataman_client:request_files_data:  Server error: " + ack.get("msg", "<no msg>"))
+    try:
+        ack = send_control_request(server_host, request, timeout=timeout)
+        if ack.get("status") != "ok":
+            raise RuntimeError("dataman_client:request_files_data:  Server error: " + ack.get("msg", "<no msg>"))
+    except Exception as e:
+        print(e)
 
     # ---- Receive Variables over Dataman ----
     vardata = read_from_stream(io, server_host, variables)
@@ -140,13 +144,16 @@ def request_files_data(server_host, files, variables, starts=None, counts=None, 
             raise TypeError("dataman_client:request_files_data:  variables must be either a string or a list of variable strings")
 
         if isinstance(files, str):
-            files = files.split(',')
-
+            files = files.split(',')            # side effect of split is to create a list (of len 1 if the char isn't in the string)
         if isinstance(variables, str):
-            if variables == "":    # Read all variables in file
-                variables = None
-            else:
-                variables = variables.split(",")  # side effect of split is to create a list (of len 1 if the char isn't in the string)
+            variables = variables.split(",")
+        if variables == ['']:
+            file_meta = request_files_metadata(server_host, files)
+            variables = []
+            for ifm in range(len(files)):
+                variables.append(list(file_meta[files[ifm]].keys()))
+        if isinstance(variables[0], str):       # Needs to be in indexable list with len(variables) == len(files)
+            variables = [variables]*len(files)
 
         if not (starts is None and counts is None) and (not len(variables) == len(starts) or not len(starts) == len(counts)):
             raise ValueError("dataman_client:request_files_data:  if either starts or counts is specified then starts, counts, AND variables must be a list of the same length")
@@ -169,14 +176,14 @@ def request_files_data(server_host, files, variables, starts=None, counts=None, 
 
         data = {}
         for it, file in zip(range(len(files)), files):
-            vardata = request_file_data(ad, stream, server_host, file, variables, starts, counts, timeout, checksum_method, cast_to)
+            vardata = request_file_data(ad, stream, server_host, file, variables[it], starts, counts, timeout, checksum_method, cast_to)
 
             if is_timestep > 0:  # 1 step per variable with server failure if more is required, so vardata is a list that's 1 element long per variable
                 if "meta" not in data:
                     data["meta"] = []
                 data["meta"].append(vardata["meta"])  # list
 
-                for var in variables:
+                for var in variables[it]:
                     if var not in data:
                         shp = vardata[var].shape
                         shp = (shp + (1,)) if len(shp) == 1 else shp  # guarantee two dims so below appends a third dim - output_dim == 3 always
@@ -211,24 +218,24 @@ def request_files_metadata(server_host, files, timeout=30.0, checksum_method=DEF
 
             filedata = ack.get("message")
 
-            for key, _ in filedata.items():
-                filedata[key]['AvailableStepsCount'] = int(filedata[key]['AvailableStepsCount'])
-                filedata[key]['Shape'] = [int(item.strip()) for item in filedata[key]['Shape'].split(',')]
-                filedata[key]['SingleValue'] = bool(filedata[key]['SingleValue'])
-                if filedata[key]['Type'] == 'double':
-                    filedata[key]['Max'] = float(filedata[key]['Max'])
-                    filedata[key]['Min'] = float(filedata[key]['Min'])
-                elif filedata[key]['Type'] == 'int32_t':
-                    filedata[key]['Max'] = int(filedata[key]['Max'])
-                    filedata[key]['Min'] = int(filedata[key]['Min'])
+            try:
+                for key, _ in filedata.items():
+                    filedata[key]['AvailableStepsCount'] = int(filedata[key]['AvailableStepsCount'])
+                    filedata[key]['SingleValue'] = bool(filedata[key]['SingleValue'])
+                    if not filedata[key]['SingleValue']:
+                        filedata[key]['Shape'] = [int(item.strip()) for item in filedata[key]['Shape'].split(',')]
+                    else:
+                        filedata[key]['Shape'] = [1,]
+                    if filedata[key]['Type'] == 'double':
+                        filedata[key]['Max'] = float(filedata[key]['Max'])
+                        filedata[key]['Min'] = float(filedata[key]['Min'])
+                    elif filedata[key]['Type'] == 'int32_t':
+                        filedata[key]['Max'] = int(filedata[key]['Max'])
+                        filedata[key]['Min'] = int(filedata[key]['Min'])
+            except Exception as e:
+                print(e)
 
             data[file] = filedata
-
-        # send request to close writer - we're done here
-        end_req = {"stream": stream,
-                   "file": "none",
-                   "variables": "close_stream"}
-        send_control_request(server_host, end_req, timeout=timeout)
 
         return data
 
@@ -238,9 +245,9 @@ def request_files_metadata(server_host, files, timeout=30.0, checksum_method=DEF
 
 
 # For debugging, remove later
-#if __name__ == "__main__":
-#    try:
-#        tmp = request_files_data('127.0.0.1', ['E:\\circ_es_tf_normp_turb\\xgc.f3d.01000.bp', 'E:\\circ_es_tf_normp_turb\\xgc.f3d.01002.bp', 'E:\\circ_es_tf_normp_turb\\xgc.f3d.01004.bp'], ['e_den','i_den'], [[0,0],[0,0]], [[32,73908],[32,73908]], 300)
-#        print(tmp)
-#    except KeyboardInterrupt:
-#        print("Shutting down")
+if __name__ == "__main__":
+    try:
+        tmp = request_files_data('127.0.0.1', ['E:\\circ_es_tf_normp_turb\\xgc.f3d.01000.bp', 'E:\\circ_es_tf_normp_turb\\xgc.f3d.01002.bp', 'E:\\circ_es_tf_normp_turb\\xgc.f3d.01004.bp'], ['e_den','i_den'], None, None, 300)
+        print(tmp)
+    except KeyboardInterrupt:
+        print("Shutting down")
