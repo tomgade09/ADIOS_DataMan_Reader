@@ -1,0 +1,102 @@
+function [data, meta] = dataman_client_request_files_data(server_host, files, variables, starts, counts, cast_to, timeout, checksum_method)
+    % dataman_client_request_files_data: request multiple variables and files / timesteps from DataMan server
+    if nargin < 6
+        cast_to = '';
+    end
+    if nargin < 7
+        timeout = 30;
+    end
+    if nargin < 8
+        checksum_method = 'none';
+    end
+    debug = true;
+
+    if (strcmpi(server_host, '0.0.0.0') || isempty(py.list(server_host)))
+        server_host = '10.4.57.16';
+    end
+
+    if (isstring(files) && numel(files) > 1) || (isstring(variables) && numel(variables) > 1)
+        error("dataman_client_request_files_data: String arrays not supported")
+    end
+    if isstring(files) || ischar(files)
+        files = split(files, ',');   % has side effect of putting non comma-delimited strings into a 1x1 cell array
+    end
+    if isstring(variables) || ischar(variables)
+        variables = split(variables, ',');
+    end
+
+    % ensure Python path includes client.py
+    full_path = fileparts(which('dataman_client_request_files_data.m'));  % python file must be in same directory
+    py.sys.path().append(full_path);
+    dm_mod = py.importlib.import_module('dataman_client');
+    if debug
+        py.importlib.reload(dm_mod);
+    end
+
+    % convert to py.list
+    files_py = py.list(files);
+    variables_py = py.list(variables);
+    if nargin>=4 && ~isempty(starts)
+        starts_py = py.list(starts);
+        if isempty(starts_py)  % stupid workaround since isempty("") == False for some reason
+            starts_py = py.None;
+        end
+    else
+        starts_py = py.None;
+    end
+    if nargin>=5 && ~isempty(counts)
+        counts_py = py.list(counts);
+        if isempty(counts_py)
+            counts_py = py.None;
+        end
+    else
+        counts_py = py.None;
+    end
+
+    % request_files_data(server_host, files, variables, starts=None, counts=None, timeout=30.0, checksum_method=DEFAULT_CKSUM, cast_to=None)
+    py_res = py.dataman_client.request_files_data(server_host, files_py, variables_py, starts_py, counts_py, timeout, checksum_method, cast_to);
+
+    keys = string(cell(py.list(py_res.keys())));
+    meta = cell(py_res{"meta"});
+    for (f = 1:numel(files))
+        meta{f} = jsondecode(char(py.json.dumps(meta{f})));
+    end
+    data = struct();
+    for (v = 1:numel(keys))
+        if (strcmpi(keys{v},"meta"))
+            continue;
+        end
+        data.(keys{v}) = permute(cast_numpy_to_matlab(py_res{keys{v}}), [2,1,3]); % for now need to do this - later, load into memory this way
+    end
+
+    % TODO: check metas to make sure transfer happened ok
+end
+
+function arr_m = cast_numpy_to_matlab(arr_n)
+    try
+        switch char(arr_n.dtype.name)
+            case 'float64'
+                arr_m = double(arr_n);
+            case 'float32'
+                arr_m = single(arr_n);
+            case 'int32'
+                arr_m = int32(arr_n);
+            case 'int64'
+                arr_m = int64(arr_n);
+            case 'uint32'
+                arr_m = uint32(arr_n);
+            case 'uint64'
+                arr_m = uint64(arr_n);
+            case 'char'
+                arr_m = char(arr_n);
+            case 'bytes'
+                arr_m = native2unicode(uint8(arr_n), 'UTF-8');
+            case 'bool'
+                arr_m = logical(arr_n);
+            otherwise
+                arr_m = arr_n;  % i.e. no idea what it is
+        end
+    catch
+        arr_m = arr_n;
+    end
+end  % end function
