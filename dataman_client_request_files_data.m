@@ -10,6 +10,7 @@ function [data, meta] = dataman_client_request_files_data(server_host, files, va
         checksum_method = 'none';
     end
     debug = true;
+    git_pull = true;
 
     if (strcmpi(server_host, '0.0.0.0') || isempty(py.list(server_host)))
         server_host = '10.4.57.16';
@@ -25,19 +26,30 @@ function [data, meta] = dataman_client_request_files_data(server_host, files, va
         variables = split(variables, ',');
     end
 
-    % ensure Python path includes client.py
+    % ensure Python path includes dataman_client.py, git pull
     full_path = fileparts(which('dataman_client_request_files_data.m'));  % python file must be in same directory
+    if (git_pull)
+        wd = pwd();
+        cd(full_path);
+        [git_status, git_cmdout] = system('git pull origin master');
+        cd(wd);
+    end
+
     py.sys.path().append(full_path);
+    dt = string(datetime('now','TimeZone','local','Format','yyMMdd.HHmmss'));
+    diary(string(full_path) + "/log/request" + dt + ".log");              % log to file
+
     dm_mod = py.importlib.import_module('dataman_client');
     if debug
         py.importlib.reload(dm_mod);
+        py.dataman_client.debug_message_switch(server_host, true);
     end
 
     % convert to py.list
     files_py = py.list(files);
     variables_py = py.list(variables);
     if nargin>=4 && ~isempty(starts)
-        starts_py = py.list(starts);
+        starts_py = py.list(int32(starts));
         if isempty(starts_py)  % stupid workaround since isempty("") == False for some reason
             starts_py = py.None;
         end
@@ -45,7 +57,7 @@ function [data, meta] = dataman_client_request_files_data(server_host, files, va
         starts_py = py.None;
     end
     if nargin>=5 && ~isempty(counts)
-        counts_py = py.list(counts);
+        counts_py = py.list(int32(counts));
         if isempty(counts_py)
             counts_py = py.None;
         end
@@ -70,6 +82,8 @@ function [data, meta] = dataman_client_request_files_data(server_host, files, va
     end
 
     % TODO: check metas to make sure transfer happened ok
+
+    diary off
 end
 
 function arr_m = cast_numpy_to_matlab(arr_n)

@@ -1,7 +1,6 @@
 """
 dataman_server.py : listen for clients requesting BP file metadata and data from a local disk and serve using the DataMan protocol
 
-Written in coordination with ChatGPT, which recommended the approach and provided template code, to which the author made substantial updates
 Author: Tom Gade, University of Minnesota
 Date: 04 Dec 2025
 """
@@ -14,12 +13,16 @@ import json
 import uuid
 import numpy as np
 import zlib
+import time
 import hashlib
 import traceback
+from pathlib import Path
 from typing import Union
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 
-VERSION = str(1.0)
+from Log import ADIOSDataManLog
+
+VERSION = "1.0"
 
 #
 # ---------------- Configuration ----------------
@@ -33,8 +36,11 @@ REQUEST_TIMEOUT = 10  # seconds
 DATAMAN_BUFSIZE = 1024000000
 DATAMAN_TIMEOUT = "30.0"
 BASE_FOLDER = "/datasets/"  # name of base folder mounted to docker container
-STREAM_METADATA = ["base_folder", "dataman_port", "dataman_bufsize", "dataman_timeout", "server_version","shutdown_server"]
+STREAM_METADATA = ["base_folder","dataman_port","dataman_bufsize","dataman_timeout","server_version","shutdown_server","switch_debug"]
 SERVER_RUNNING = True
+DEBUG = False
+
+log = ADIOSDataManLog(time.time(), "ADIOS2 DataMan Server", DEBUG)
 
 
 #
@@ -53,18 +59,6 @@ open_files = {}  # path -> (fh, io)
 #
 # ---------------- Utility Functions ----------------
 #
-# NOTE: This is not the recommended way to do things - use tracebacks instead - to be removed
-#def append_text_to_exception(text: str,e: Exception) -> Exception:
-#    # Shortcut evaluation of if stmt will prevent e.args[0] from executing if e doesn't have args or if args isn't tuple, so no throw
-#    try:
-#        if isinstance(e, Exception) and isinstance(e.args, tuple) and isinstance(e.args[0],str):
-#            e.args[0] += str(text)
-#        else:
-#            raise RuntimeError("e is not exception")
-#    except Exception as e:
-#        print(f"MSG:  append_text_to_exception : could not append text to exception: {text}")
-#
-#    return e
 
 def compute_checksum(data: Union[np.ndarray,list], checksum_method: str) -> str:
     """Compute checksum based on configured method."""
@@ -100,6 +94,8 @@ def fix_start_count(shp: Union[tuple, list], start: list, count: list) -> (list,
     #           - Then just insert 1, 0 for count, start, respectively, at that location to "pad"
     #       - ERROR!!:        else:  no matter how you slice it, this is just wrong
     # Note, with how the writer writes as of now, the 2) case shouldn't execute
+    log.debug(f"Initial shp: {shp}, start: {start}, count: {count}")
+
     fail = False
     # 1) doesn't need any fixing
     if len(shp) == len(count):
@@ -131,6 +127,8 @@ def fix_start_count(shp: Union[tuple, list], start: list, count: list) -> (list,
         if s < 0 or c <= 0 or (s + c) > dimlen:
             raise ValueError(f"Out of bounds on dim {dim}: start {s} count {c} dimlen {dimlen}")
 
+    log.debug(f"Final start: {start}, count: {count}")
+
     return start, count
 
 def write_to_stream(io: adios2.IO, meta: dict, varnames: list = None, data: list = None) -> None:
@@ -142,11 +140,12 @@ def write_to_stream(io: adios2.IO, meta: dict, varnames: list = None, data: list
     isdata = data is not None and varnames is not None
 
     io.set_engine("DataMan")
-    io.set_parameters({"IPAddress": "0.0.0.0",
+    io.set_parameters({"IPAddress": CONTROL_HOST,
                        "Port": str(DATAMAN_PORT),
                        "Timeout": DATAMAN_TIMEOUT,
                        "RendezvousReaderCount": "1",
-                       "MaxStepBufferSize": str(DATAMAN_BUFSIZE)})
+                       "MaxStepBufferSize": str(DATAMAN_BUFSIZE),
+                       "TransportMode": "reliable"})
     try:  # non-fatal error, just pass and full send if failure
         meta = json.dumps(meta)
     except:
@@ -160,11 +159,11 @@ def write_to_stream(io: adios2.IO, meta: dict, varnames: list = None, data: list
 
     with adios2.Stream(io, io._name, "w") as stream:
         for _ in stream.steps(1):
-            print(f"MSG:  write_to_stream : Writing meta and data: {varnames}")
+            log.info(f"Writing meta and data: {varnames}")
             stream.write(varmeta, meta)
             if isdata:
                 for v, vardata in zip(var, data):
-                    print(f"MSG:  write_to_stream : Writing variable: {v.name()} to stream, shape: {vardata.shape}, {v.shape()}")
+                    log.debug(f"Writing variable: {v.name()} to stream, shape: {vardata.shape}, {v.shape()}")
                     stream.write(v, vardata)
 
 
@@ -176,29 +175,31 @@ def safe_open_bp(path: str) -> (adios2.IO, adios2.Engine):
             raise FileNotFoundError(f"BP file not found: {path}")
         io = AD.declare_io(uuid.uuid4().hex[:12])
         en = io.open(path, adios2.Mode.Read)
-        print(f"MSG:  safe_open_bp : Opened BP file: {path}")
+        log.info(f"Opened BP file: {path}")
         return io, en
 
 def safe_close_bp(io: adios2.IO, en: adios2.Engine) -> None:
+    log.debug(f"Closing BP file {io._name}")
+
     en.close()
     AD.remove_io(io._name)
-
-    print(f"MSG:  safe_close_bp : Closed BP file")
 
     return io, en
 
 def process_stream_data(fname: str, varname: str, data_list: list, cast_to: str) -> np.ndarray:
+    log.debug(f"Shape data_list[0]: {data_list[0].shape}, cast_to: {cast_to}")
+
     shp = data_list[0].shape
     if len(data_list) > 1:  # multiple steps per variable per file - treat as column-wise data
         if (len(shp) == 2 and shp[1] > 1) or len(shp) > 2:
-            print(f"WARNING:  read_from_file : var {varname} in file {fname} has unexpected shape.  Only one 1D slice per step in file will be added to dataset.")
+            log.warning(f"var {varname} in file {fname} has unexpected shape.  Only one 1D slice per step in file will be added to dataset.")
         shp = shp[0] + (len(data_list), 1,) if len(shp) > 1 else shp
         data = np.zeros(shp, dtype=cast_to)
         for idat in range(len(data_list)):
             data[:, idat, 0] = data_list[idat]
     else:
         if (len(shp) == 3 and shp[2] > 1) or (len(shp) > 3):
-            print(f"WARNING:  read_from_file : var {varname} in file {fname} has unexpected shape.  Only one 2D slice will be added to dataset.")
+            log.warning(f"var {varname} in file {fname} has unexpected shape.  Only one 2D slice will be added to dataset.")
         shp = (1,) if len(shp) == 0 else shp
         shp = shp + (1,) if len(shp) == 1 else shp  # make sure array is len 2
         shp = shp[0:1] if len(shp) > 2 else shp
@@ -240,7 +241,7 @@ def read_from_file(fname: str, varname: str, cast_to: str = None, start: list = 
 
             # cast_to evaluates to same for each step, some duplication here, but need the file open and step started, and it's cheap enough
             cast_to = map_adios_type_to_numpy(cast_to if cast_to is not None else var.type())
-            print(f"MSG:  read_from_file : Reading var: {varname} from file: {fname} step: {stream.current_step()}")
+            log.info(f"Reading start: {st}, count: {ct}, var: {varname} from file: {fname} step: {stream.current_step()}")
             data_list.append(stream.read(var, start=st, count=ct))
 
     # ---- Step 3: Post process data, if not string ----
@@ -282,7 +283,7 @@ def check_buf_size(file: str, variable: str, cast_to: str = "") -> int:
     try:
         io, en = safe_close_bp(io, en)
     except Exception as e:    # Don't want this to stop execution - we consider this a non-fatal error - so we catch
-        print(f"WARNING:  safe_close_bp : Failed to close BP file (but apparently successfully opened) {file}")
+        log.warning(f"Failed to close BP file (but apparently successfully opened) {file}")
 
     return 1
 
@@ -327,7 +328,7 @@ def map_adios_type_to_numpy(adios_type: str):
         case "string":
             np_type = str
         case _:
-            print(f"MSG:  map_adios_type_to_numpy : Warning: unknown adios_type: {adios_type}.  Using double")
+            log.warning(f"unknown adios_type: {adios_type}.  Using double")
             np_type = np.float64
 
     return np_type
@@ -353,17 +354,22 @@ def receive_control_signal(conn: socket.socket, timeout: float = 10.0, raise_on_
         if not s:
             raise ValueError("Empty control signal")
         sig = json.loads(s)
+
+        log.debug(f"Received and decoded signal: {sig}")
     except:
         # Only attempt to fix the signal if decode fails
-        if not isinstance(data, dict):
+        if not isinstance(sig, dict):
+            log.debug(f"Signal did not decode to dict properly.  Trying to find status: ok")
             # if something happened to the signal, still try to find "status":"ok" in the str(data)
             if str(data).find('"status":"ok"') > 1 or str(data).find('\\"status\\":\\"ok\\"'):
+                log.debug(f"Found status: ok, despite failure to decode to dict. data: {data}")
                 sig = {"status":"ok","message":data}
             else:
+                log.debug(f"Did not find status:ok in text string.  data: {data}")
                 sig = {"status":"error","message":str(data)}
         else:
-            sig = data
             if "status" not in data:
+                log.debug(f"data decoded to dict properly.  'status' not found.  adding status: error")
                 sig["status"] = "error"
 
     # Signals can be 1) file / data requests in which case "status" won't exist, but "stream" will, 2) ACKs, which are exactly opposite
@@ -405,7 +411,7 @@ def handle_request(req: dict) -> dict:
         starts = req.get("start",None)  # start at 0 if starts is None
         counts = req.get("count",None)  # count is set to [len(dim)] if counts in None
 
-        checksum_method = req.get("checksum_method","")  # if not specified, assume caller doesn't want checksum
+        #checksum_method = req.get("checksum_method","")     # if not specified, assume caller doesn't want checksum
         cast_to = req.get("cast_to",None)
 
         data = []
@@ -439,6 +445,8 @@ def handle_request(req: dict) -> dict:
 def handle_control_connection(conn: socket.socket) -> None:
     request_lock = False
     try:
+        log_thread_handle = log.begin_log()
+
         # ---- Step 1: Acquire semaphore ----
         request_lock = sem.acquire(timeout=10)
         if not request_lock:
@@ -470,20 +478,28 @@ def handle_control_connection(conn: socket.socket) -> None:
             send_control_signal(conn, {"status": "ok", "message": DATAMAN_TIMEOUT})
         elif req["variables"][0].lower() == "server_version":
             send_control_signal(conn, {"status": "ok", "message": VERSION})
+        elif req["variables"][0].lower() == "switch_debug":
+            global DEBUG
+            DEBUG = not DEBUG
+            log.set_debug(DEBUG)
+            send_control_signal(conn, {"status": "ok", "message": DEBUG})
         elif req["variables"][0].lower() == "shutdown_server":
             send_control_signal(conn, {"status":"ok", "message":"server shutting down"})
             global SERVER_RUNNING     # Kill switch just in case
             SERVER_RUNNING = False
         else:
-            resp = {"status":"ok","message":msg}
-            send_control_signal(conn, resp)
+            if not Path(req["file"]).exists():
+                send_control_signal(conn, {"status": "error", "message": "file not found"})
+                raise ValueError("File does not exist")
+            else:
+                send_control_signal(conn, {"status":"ok","message":msg})
 
 
             # ---- Step 3: Handle Request - Read variables from a specified file ----
             future = executor.submit(handle_request, req)
             try:
                 result = future.result(timeout=REQUEST_TIMEOUT)
-                ack = send_control_signal(conn, result, False)  # Wait for ack back so we know when to move to next request
+                ack = send_control_signal(conn, result, True)  # Wait for ack back so we know when to move to next request
             #except TimeoutError as e:    # don't think I need this - I'll just do exactly this for all exceptions
             #    future.cancel()
             #    resp = {"status":"error","message":"request timed out"}
@@ -493,17 +509,17 @@ def handle_control_connection(conn: socket.socket) -> None:
                 future.cancel()
                 print(type(e).__name__,"dataman_server : ",e)
                 traceback.print_exc()   # not sure if my catching of exceptions, appending text, then rethrowing will prevent accurate traceback...
-                result = {"status":"error","message":str(e)}
-                send_control_signal(conn, result)
-
-        print(f"MSG:  handle_control_connection : Handled request:")
-        print(f"\tVariables: {req.get('variables')}")
-        print(f"\tFile:      {req.get('file')}")
-        print(f"\tStream:    {req.get('stream')}")
+                #result = {"status":"error","message":str(e)}
+                #send_control_signal(conn, result)
+        log.info(f"Handled request:")
+        log.info(f"\tVariables: {req.get('variables')}")
+        log.info(f"\tFile:      {req.get('file')}")
+        log.info(f"\tStream:    {req.get('stream')}")
     except Exception as e:
-        print("ERROR: dataman_server : handle_control_connection : ", type(e).__name__, e)
+        log.exception(f"{type(e).__name__}({e})")
         traceback.print_exc()
     finally:
+        log.end_log(log_thread_handle)
         conn.close()
         if request_lock:
             sem.release()
@@ -515,14 +531,14 @@ def control_listener() -> None:
     s.bind((CONTROL_HOST, CONTROL_PORT))
     s.listen(16)
     print(f"dataman_server : Control listener running on {CONTROL_HOST}:{CONTROL_PORT}")
+    print("")
 
     while SERVER_RUNNING:
         try:
             conn, addr = s.accept()
             t = threading.Thread(target=handle_control_connection,args=(conn,),daemon=True)
             t.start()
-            print(f"MSG:  dataman_server : Request handling complete for addr {addr}")
-            print("================================================================")
+            print(f"Request handling complete for addr {addr}")
             print("")
             print("")
         except Exception as e:  # Treat request exceptions as non-fatal (inside while True) - discard request and keep listening
@@ -537,8 +553,10 @@ def control_listener() -> None:
 if __name__ == "__main__":
     try:
         print("================================================================")
-        print(f"dataman_server : Starting server on control:{CONTROL_PORT}, dataman:{DATAMAN_PORT}")
+        print(f"dataman_server : Version {VERSION} : Starting server on control:{CONTROL_PORT}, dataman:{DATAMAN_PORT}")
         control_listener()
     except KeyboardInterrupt:
-        print("Shutting down")
         executor.shutdown(wait=True)
+    finally:
+        print("Shutting down")
+        print("================================================================")
