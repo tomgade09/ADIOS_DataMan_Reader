@@ -6,6 +6,7 @@ Date: 04 Dec 2025
 """
 
 import os
+import re
 import adios2
 import socket
 import threading
@@ -22,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError
 
 from Log import ADIOSDataManLog
 
-VERSION = "1.0"
+VERSION = "pre 2.0 branch cache reads and send"
 
 #
 # ---------------- Configuration ----------------
@@ -386,16 +387,70 @@ def send_control_signal(conn: socket.socket, signal: dict, is_ack: bool = True, 
         ack = receive_control_signal(conn, 10.0, raise_on_error)   # receive_control_signal checks ack automatically
     return ack
 
-
-def validate_request(req: dict) -> (bool, str):
+def parse_request(req: dict) -> dict:
     """Basic validation for required fields."""
+    log.debug(f"Parsing request {req}")
     if not isinstance(req, dict):
-        return False, "request must be a dict"
-    required = ["stream", "file", "variables"]
-    for r in required:
+        raise ValueError("Request must be a dict")
+
+    reqd_all = ["stream", "variables"]  # All requests must have
+    for r in reqd_all:
         if r not in req:
-            return False, f"Missing field '{r}', all required fields: {required}, request: {req}"
-    return True, f"Request validated.  Processing."
+            raise ValueError(f"Missing field '{r}', all required fields: {reqd_all}, request: {req}")
+
+    if not isinstance(req["variables"], list):
+        raise ValueError("Variables must be a list of string(s)")
+
+    # If the request is for variables data from file(s), then req must have either:
+    # 1) "files" list of strings
+    # 2) "prefix" string ("xgc.f3d.", etc), "folder" string, "numbers" list of ints
+    # 3) "prefix" string, "folder" string, "range_start" int, "range_end" int, "range_stride" int
+    # Note: this case also applies to "files_metadata", by design
+    if req["variables"][0] not in STREAM_METADATA:  # Then variables are to be read from file
+        # Handle prefix and folder - ensure correct trailing characters
+        if "prefix" in req and req["prefix"][-1] != ".":
+            req["prefix"] = req["prefix"] + "."
+        if "prefix" in req:
+            pattern = re.compile(r"^xgc\..*\.$")
+            if not pattern.match(req["prefix"]):
+                raise ValueError(f"Prefix '{req['prefix']}' is not a valid prefix of the form 'xgc.*.")
+        if "folder" in req and not (req["folder"][-1] == "/" or req["folder"][-1] == "\\"):
+            req["folder"] = req["folder"] + "/"
+
+        # Check for valid request and make different types consistent
+        if "files" in req and isinstance(req["files"], list):  # 1)
+            for f in req["files"]:
+                if not isinstance(f, str):
+                    raise ValueError(f"All elements of list 'files' must be of type {str}, but is {type(f)}")
+            if "prefix" in req or "folder" in req or "numbers" in req or "range_start" in req or "range_end" in req or "range_stride" in req:
+                raise ValueError(f"If 'files' is specified, all other fields indicating timestep numbers must not be specified")
+        elif "prefix" in req and "folder" in req and "numbers" in req:
+            if "range_start" in req or "range_end" in req or "range_stride" in req:
+                raise ValueError(f"Can't specify 'range_*' if 'numbers' is in request")
+            if not isinstance(req["prefix"], str) or not isinstance(req["folder"], str) or not isinstance(req["numbers"], int):
+                raise ValueError(f"'prefix' and 'folder' must be a string, 'numbers' must be a list of ints")
+
+            req["files"] = [(req["folder"] + req["prefix"] + f"{n:05d}" + ".bp") for n in req["numbers"]]
+        elif "prefix" in req and "folder" in req and "range_start" in req and "range_end" in req and "range_stride" in req:
+            if "numbers" in req:
+                raise ValueError(f"Can't specify 'numbers' if 'range_*' is in request")
+            if (not isinstance(req["prefix"], str) or not isinstance(req["folder"], str) or not isinstance(req["range_start"], int)
+                or not isinstance(req["range_end"], int) or not isinstance(req["range_stride"], int)):
+                raise ValueError(f"'prefix' and 'folder' must be a string, 'range_start', 'range_end', and 'range_stride' must be ints'")
+
+            req["numbers"] = list(range(req["range_start"], req["range_end"]+req["range_stride"], req["range_stride"]))  # works whether stride is pos or neg
+            req["files"] = [(req["folder"] + req["prefix"] + f"{n:05d}" + ".bp") for n in req["numbers"]]
+        else:
+            raise ValueError(f"Unable to deduce files requested.  Received req: {req}")
+
+        req.pop("range_start", None)
+        req.pop("range_end", None)
+        req.pop("range_stride", None)
+        req.pop("folder", None)
+        req.pop("prefix", None)
+    #else: # Nothing needs changing with stream metadata - presence of "variables" and "stream" already checked for
+
+    return req
 
 def handle_request(req: dict) -> dict:
     """Process a full request with one file/timestep, potentially many variables.  Assumes request is valid - this is the caller's responsibility"""
@@ -403,7 +458,7 @@ def handle_request(req: dict) -> dict:
         io = AD.declare_io(req["stream"])
 
         stream = req["stream"]
-        file = req["file"]    # It is the caller's responsibility to request BASE_FOLDER or know it in advance - this file loc must be right
+        file = req["files"][0]    # It is the caller's responsibility to request BASE_FOLDER or know it in advance - this file loc must be right
         variables = req.get("variables", [""])   # User must specify variables - this is checked in validate_request as a req'd variable
         if variables == [""]:
             raise ValueError("Variables cannot be empty")
@@ -460,13 +515,11 @@ def handle_control_connection(conn: socket.socket) -> None:
 
         # ---- Step 2: Receive Request, Validate, and Ack ----
         req = receive_control_signal(conn)
-        valid, msg = validate_request(req)
+        req = parse_request(req)
         # ---- Step 2a: Handle special cases (e.g. request folder, port, etc) ----
         # Check special cases first - file metadata and stream metadata
-        if isinstance(req["variables"], str):
-            req["variables"] = req["variables"].split(',')   # has side effect of assigning string with no ',' to a 1 elem list
         if req["variables"][0].lower() == "file_metadata":
-            msg = get_available_variables(req["file"])
+            msg = get_available_variables(req["files"][0])   # Each file_metadata request is required to be sent separately
             send_control_signal(conn, {"status": "ok", "message": msg})
         elif req["variables"][0].lower() == "base_folder":
             send_control_signal(conn, {"status": "ok", "message": BASE_FOLDER})
@@ -480,7 +533,7 @@ def handle_control_connection(conn: socket.socket) -> None:
             send_control_signal(conn, {"status": "ok", "message": VERSION})
         elif req["variables"][0].lower() == "switch_debug":
             global DEBUG
-            DEBUG = not DEBUG
+            DEBUG = req["debug"]      # This isn't checked for in "parse_request", but will throw here if not present
             log.set_debug(DEBUG)
             send_control_signal(conn, {"status": "ok", "message": DEBUG})
         elif req["variables"][0].lower() == "shutdown_server":
@@ -488,32 +541,26 @@ def handle_control_connection(conn: socket.socket) -> None:
             global SERVER_RUNNING     # Kill switch just in case
             SERVER_RUNNING = False
         else:
-            if not Path(req["file"]).exists():
-                send_control_signal(conn, {"status": "error", "message": "file not found"})
-                raise ValueError("File does not exist")
-            else:
-                send_control_signal(conn, {"status":"ok","message":msg})
-
+            for f in req["files"]:
+                if not Path(f).exists():
+                    send_control_signal(conn, {"status": "error", "message": "file not found"})
+                    raise ValueError("File does not exist")
+            send_control_signal(conn, {"status":"ok","message":"Request validated.  Serving."})
 
             # ---- Step 3: Handle Request - Read variables from a specified file ----
             future = executor.submit(handle_request, req)
             try:
                 result = future.result(timeout=REQUEST_TIMEOUT)
                 ack = send_control_signal(conn, result, True)  # Wait for ack back so we know when to move to next request
-            #except TimeoutError as e:    # don't think I need this - I'll just do exactly this for all exceptions
-            #    future.cancel()
-            #    resp = {"status":"error","message":"request timed out"}
-            #    send_control_signal(conn, resp, False)
-            #    print(type(e).__name__, e)
             except Exception as e:
                 future.cancel()
                 print(type(e).__name__,"dataman_server : ",e)
                 traceback.print_exc()   # not sure if my catching of exceptions, appending text, then rethrowing will prevent accurate traceback...
-                #result = {"status":"error","message":str(e)}
-                #send_control_signal(conn, result)
+                result = {"status":"error","message":str(e)}
+                send_control_signal(conn, result)
         log.info(f"Handled request:")
         log.info(f"\tVariables: {req.get('variables')}")
-        log.info(f"\tFile:      {req.get('file')}")
+        log.info(f"\tFiles:     {req.get('files')}")
         log.info(f"\tStream:    {req.get('stream')}")
     except Exception as e:
         log.exception(f"{type(e).__name__}({e})")

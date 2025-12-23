@@ -29,7 +29,7 @@ RECV_BUF = 16 * 1024
 DATAMAN_BUF = 1024000000
 DEBUG = False
 
-VERSION = "1.0"    # Need a way to check versions - since server functions are imported
+VERSION = "pre 2.0 branch cache reads and send"    # Need a way to check versions - since server functions are imported
 
 log = ADIOSDataManLog(time.time(), "ADIOS2 DataMan Server", DEBUG)
 
@@ -120,7 +120,7 @@ def request_file_data(ad: adios2.Adios, stream: str, server_host: str, file: str
 
         request = {"stream": stream}
 
-        request["file"] = file
+        request["files"] = [file]
         request["variables"] = variables
         if start: request["start"] = start
         if count: request["count"] = count
@@ -269,8 +269,10 @@ def request_stream_metadata(server_host: str, stream_var: str, timeout: float = 
         stream = STREAM_UUID
         request = {}
         request["stream"] = stream
-        request["file"] = "dummy.bp"
+        request["files"] = "dummy.bp"
         request["variables"] = [stream_var]    # STREAM_METADATA = ["base_folder","dataman_port","dataman_bufsize","dataman_timeout","server_version","shutdown_server","switch_debug"]
+        if stream_var == "switch_debug":
+            request["debug"] = DEBUG
 
         s = open_socket_and_connect(server_host)
         ret = send_control_signal(s, request, False)
@@ -304,7 +306,7 @@ def request_files_metadata(server_host: str, files: list, timeout: float = 10.0)
         for file in files:
             request = {}
             request["stream"] = stream
-            request["file"] = file
+            request["files"] = [file]
             request["variables"] = ["file_metadata"]
 
             s = open_socket_and_connect(server_host, timeout)    # need to open socket for each file requested
@@ -363,12 +365,10 @@ def shutdown_server(server_host: str, timeout: float = 10.0) -> str:
     return request_stream_metadata(server_host, "shutdown_server", timeout)
 
 def debug_message_switch(server_host: str, debug: bool = True, timeout: float = 10.0) -> str:
-    ack = request_stream_metadata(server_host, "switch_debug", timeout)
-    if ack != debug:  # this call is just a switch - if it was already set to debug, need to switch again
-        ack = request_stream_metadata(server_host, "switch_debug", timeout)
     global DEBUG
-    DEBUG = debug     # wait until success ack to set here
+    DEBUG = debug
     log.set_debug(DEBUG)
+    ack = request_stream_metadata(server_host, "switch_debug", timeout)  # ack contains value of DEBUG global on server
     return ack
 
 def get_filename_from_int_list(prefix: str, int_list: list, postfix: str) -> list:
@@ -383,10 +383,12 @@ if __name__ == "__main__":
         #print(request_dataman_timeout('10.4.57.16'))
         #print(request_dataman_bufsize('10.4.57.16'))
         #print(debug_message_switch('10.4.57.16'))
-        debug_message_switch('10.4.57.16')
-        files = get_filename_from_int_list("/datasets/circ_es_tf_rmp_turb_original_run/xgc.f3d.", list(range(2, 2000, 2)), ".bp")
-        tmp = request_files_data('10.4.57.16', files, ['e_den', 'i_den'], [0, 0], [32, 73908], 10, cast_to='float')
+        #debug_message_switch('10.4.57.16')
+        #files = get_filename_from_int_list("/datasets/circ_es_tf_rmp_turb_original_run/xgc.f3d.", list(range(2, 2000, 2)), ".bp")
+        #tmp = request_files_data('10.4.57.16', files, ['e_den', 'i_den'], [0, 0], [32, 73908], 10, cast_to='float')
         #tmp = request_files_data('10.4.57.16', ['/datasets/circ_es_tf_rmp_turb_original_run/xgc.f3d.01000.bp', '/datasets/circ_es_tf_rmp_turb_original_run/xgc.f3d.01002.bp', '/datasets/circ_es_tf_rmp_turb_original_run/xgc.f3d.01004.bp'], ['e_den', 'i_den'], [0,0], [32,73908], 10, cast_to='float')
+        debug_message_switch('127.0.0.1')
+        tmp = request_files_data('127.0.0.1', ['E:\\circ_es_tf_rmp_turb\\xgc.f3d.01000.bp','E:\\circ_es_tf_rmp_turb\\xgc.f3d.01002.bp','E:\\circ_es_tf_rmp_turb\\xgc.f3d.01004.bp'],['e_den', 'i_den'], [0, 0], [32, 73908], 10, cast_to='float')
         print(tmp)
     except KeyboardInterrupt:
         print("Shutting down")
