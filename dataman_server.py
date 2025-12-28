@@ -6,6 +6,7 @@ Date: 04 Dec 2025
 """
 
 import os
+import re
 import adios2
 import socket
 import threading
@@ -16,13 +17,14 @@ import zlib
 import time
 import hashlib
 import traceback
+from queue import Queue
 from pathlib import Path
 from typing import Union
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 
 from Log import ADIOSDataManLog
 
-VERSION = "1.0"
+VERSION = "2.0"
 
 #
 # ---------------- Configuration ----------------
@@ -32,9 +34,10 @@ CONTROL_PORT = int(os.environ.get("DATAMAN_CONTROL_PORT", 50001))
 DATAMAN_PORT = int(os.environ.get("DATAMAN_PORT", 50002))
 MAX_WORKERS = int(os.environ.get("DATAMAN_MAX_WORKERS", 5))
 RECV_BUF = 16 * 1024
-REQUEST_TIMEOUT = 10  # seconds
-DATAMAN_BUFSIZE = 1024000000
-DATAMAN_TIMEOUT = "30.0"
+REQUEST_TIMEOUT = 180  # seconds
+DATAMAN_BUFSIZE = 128000000
+DATAMAN_TIMEOUT = "120.0"
+DEFAULT_TIMEOUT = 20.0      # for sockets and semaphore
 BASE_FOLDER = "/datasets/"  # name of base folder mounted to docker container
 STREAM_METADATA = ["base_folder","dataman_port","dataman_bufsize","dataman_timeout","server_version","shutdown_server","switch_debug"]
 SERVER_RUNNING = True
@@ -59,7 +62,6 @@ open_files = {}  # path -> (fh, io)
 #
 # ---------------- Utility Functions ----------------
 #
-
 def compute_checksum(data: Union[np.ndarray,list], checksum_method: str) -> str:
     """Compute checksum based on configured method."""
     if checksum_method == "crc32":
@@ -94,7 +96,7 @@ def fix_start_count(shp: Union[tuple, list], start: list, count: list) -> (list,
     #           - Then just insert 1, 0 for count, start, respectively, at that location to "pad"
     #       - ERROR!!:        else:  no matter how you slice it, this is just wrong
     # Note, with how the writer writes as of now, the 2) case shouldn't execute
-    log.debug(f"Initial shp: {shp}, start: {start}, count: {count}")
+    #log.debug(f"Initial shp: {shp}, start: {start}, count: {count}")
 
     fail = False
     # 1) doesn't need any fixing
@@ -127,44 +129,9 @@ def fix_start_count(shp: Union[tuple, list], start: list, count: list) -> (list,
         if s < 0 or c <= 0 or (s + c) > dimlen:
             raise ValueError(f"Out of bounds on dim {dim}: start {s} count {c} dimlen {dimlen}")
 
-    log.debug(f"Final start: {start}, count: {count}")
+    #log.debug(f"Final start: {start}, count: {count}")
 
     return start, count
-
-def write_to_stream(io: adios2.IO, meta: dict, varnames: list = None, data: list = None) -> None:
-    if varnames is not None and data is None:
-        raise RuntimeError("Cannot specify varnames and not data")
-    if data is not None and varnames is None:
-        raise RuntimeError("Cannot specify data and not varnames")
-
-    isdata = data is not None and varnames is not None
-
-    io.set_engine("DataMan")
-    io.set_parameters({"IPAddress": CONTROL_HOST,
-                       "Port": str(DATAMAN_PORT),
-                       "Timeout": DATAMAN_TIMEOUT,
-                       "RendezvousReaderCount": "1",
-                       "MaxStepBufferSize": str(DATAMAN_BUFSIZE),
-                       "TransportMode": "reliable"})
-    try:  # non-fatal error, just pass and full send if failure
-        meta = json.dumps(meta)
-    except:
-        pass
-
-    varmeta = io.define_variable("meta", meta)
-    if isdata:
-        var = []
-        for varname, vardata in zip(varnames, data):
-            var.append(io.define_variable(varname, vardata, vardata.shape, [0] * len(vardata.shape), vardata.shape, True))
-
-    with adios2.Stream(io, io._name, "w") as stream:
-        for _ in stream.steps(1):
-            log.info(f"Writing meta and data: {varnames}")
-            stream.write(varmeta, meta)
-            if isdata:
-                for v, vardata in zip(var, data):
-                    log.debug(f"Writing variable: {v.name()} to stream, shape: {vardata.shape}, {v.shape()}")
-                    stream.write(v, vardata)
 
 
 # ---- File Reading (from disk) Utilities ----
@@ -186,26 +153,39 @@ def safe_close_bp(io: adios2.IO, en: adios2.Engine) -> None:
 
     return io, en
 
+def fix_shape(shp: tuple) -> tuple:
+    # Purpose is to properly format the tuple used to create appropriately sized numpy arrays
+    if len(shp) == 0:
+        shp = (1,1)
+    elif len(shp) == 1:
+        shp = shp + (1,)
+    elif len(shp) == 2:
+        pass
+    elif shp[2] > 1: # len(shp) > 2
+        shp = shp[0:2]
+
+    return shp
+
 def process_stream_data(fname: str, varname: str, data_list: list, cast_to: str) -> np.ndarray:
     log.debug(f"Shape data_list[0]: {data_list[0].shape}, cast_to: {cast_to}")
 
-    shp = data_list[0].shape
+    shp = fix_shape(data_list[0].shape) + (1,)
+
     if len(data_list) > 1:  # multiple steps per variable per file - treat as column-wise data
-        if (len(shp) == 2 and shp[1] > 1) or len(shp) > 2:
-            log.warning(f"var {varname} in file {fname} has unexpected shape.  Only one 1D slice per step in file will be added to dataset.")
-        shp = shp[0] + (len(data_list), 1,) if len(shp) > 1 else shp
+        if shp[1] > 1 or len(data_list[0].shape) > 2:
+            #log.warning(f"multi-step var {varname} in file {fname} has shape {shp}.  Only one 1D slice per step in file will be added to dataset.")
+            raise ValueError(f"multi-step var {varname} in file {fname} has shape {shp} with dim 1 > 1.  This is not supported yet.")
+        shp = (shp[0], len(data_list), 1)
         data = np.zeros(shp, dtype=cast_to)
         for idat in range(len(data_list)):
             data[:, idat, 0] = data_list[idat]
     else:
-        if (len(shp) == 3 and shp[2] > 1) or (len(shp) > 3):
-            log.warning(f"var {varname} in file {fname} has unexpected shape.  Only one 2D slice will be added to dataset.")
-        shp = (1,) if len(shp) == 0 else shp
-        shp = shp + (1,) if len(shp) == 1 else shp  # make sure array is len 2
-        shp = shp[0:1] if len(shp) > 2 else shp
         shp = shp + (1,)
         data = np.zeros(shp, dtype=cast_to)
-        if len(data_list[0].shape) > 1:
+        if len(data_list[0].shape) > 2:
+            #log.warning(f"var {varname} in file {fname} has shape {shp} with dims n > 2.  Only (:,:) + (0,)*(n-2) (2D slice) will be added to dataset")
+            raise ValueError(f"var {varname} in file {fname} has shape {shp} with dims n > 2.  This is not supported yet.")
+        elif len(data_list[0].shape) == 2:
             data[:, :, 0] = data_list[0]
         elif len(data_list[0].shape) == 1:
             data[:, 0, 0] = data_list[0]
@@ -214,7 +194,7 @@ def process_stream_data(fname: str, varname: str, data_list: list, cast_to: str)
 
     return data
 
-def read_from_file(fname: str, varname: str, cast_to: str = None, start: list = None, count: list = None) -> Union[np.ndarray, list]:
+def read_from_file(fname: str, varname: str, cast_to: str = None, start: list = None, count: list = None, buf: np.ndarray = None) -> Union[np.ndarray, list]:
     # ---- Step 1: Check inputs ----
     if ((start is None and count is not None) or (count is None and start is not None) or
             (count is not None and start is not None and len(count) != len(start))):
@@ -228,8 +208,7 @@ def read_from_file(fname: str, varname: str, cast_to: str = None, start: list = 
     # ---- Step 2: Read data, check shapes ----
     data_list = []
     with adios2.Stream(fname, "r") as stream:
-        for _ in stream.steps():
-            stepStatus = stream.step_status()
+        for s in stream.steps():
             var = stream.inquire_variable(varname)
             shp = var.shape()
 
@@ -240,9 +219,16 @@ def read_from_file(fname: str, varname: str, cast_to: str = None, start: list = 
                 ct = count
 
             # cast_to evaluates to same for each step, some duplication here, but need the file open and step started, and it's cheap enough
-            cast_to = map_adios_type_to_numpy(cast_to if cast_to is not None else var.type())
-            log.info(f"Reading start: {st}, count: {ct}, var: {varname} from file: {fname} step: {stream.current_step()}")
-            data_list.append(stream.read(var, start=st, count=ct))
+            cast_to, _ = map_adios_type_to_numpy(cast_to if cast_to is not None else var.type())
+            #log.info(f"Reading start: {st}, count: {ct}, var: {varname} from file: {fname} step: {stream.current_step()}")
+            if buf is not None:
+                #stream.read_in_buffer(var, buf, start=st, count=ct)
+                buf = stream.read(var, start=st, count=ct)
+            else:
+                data_list.append(stream.read(var, start=st, count=ct))
+
+    if buf is not None:  # No postprocessing need
+        return buf
 
     # ---- Step 3: Post process data, if not string ----
     if not isinstance(data_list[0], str):
@@ -250,42 +236,67 @@ def read_from_file(fname: str, varname: str, cast_to: str = None, start: list = 
     else:
         return data_list
 
-# ---- Other Utilities ----
-def check_buf_size(file: str, variable: str, cast_to: str = "") -> int:
-    # DEPRECIATED: still checks var size, but does not check if all variables requested fit into memory
-    #     The current approach is to just define a large buffer size on server and let 'er buck
-    io, en = safe_open_bp(file)
-    en.begin_step()
-
-    var = io.inquire_variable(variable)
-
-    size = io.num_steps(var)
-    var_t = var.type() if cast_to == "" else cast_to
-    match var_t:
-        case "double":
-            size *= 8
-        case "float":
-            size *= 4
-        case "int64_t":
-            size *= 8
-        case "int32_t":
-            size *= 4
-        case _: # catch all - if we can't detect type, assume an upper limit of 8 bytes per data thing
-            size *= 8
-
-    for dim in var.shape():
-        size *= dim
-
-    if size > DATAMAN_BUFSIZE:
-        raise ValueError(f"Data size too large for dataman buffer size: {DATAMAN_BUFSIZE}")
-
-    en.end_step()
+def load_data_thread(n_ts_in_buf: int, chunks: int, vars: dict, q: Queue, meta: dict, varnames: list, files: list, start: list, count: list, cast_to: str):
     try:
-        io, en = safe_close_bp(io, en)
-    except Exception as e:    # Don't want this to stop execution - we consider this a non-fatal error - so we catch
-        log.warning(f"Failed to close BP file (but apparently successfully opened) {file}")
+        for ch_id in range(chunks):
+            chunk_meta = meta.copy()
+            vardata = {}                                                                                  # TODO: consider 2-dict ring buffer
+            for varname in varnames:
+                shp = fix_shape(vars[varname]["Shape"])
+                np_type, _ = map_adios_type_to_numpy(cast_to)
+                vardata[varname] = np.zeros(shape=shp + [n_ts_in_buf,], dtype=np_type)
 
-    return 1
+            ch_frst = ch_id*n_ts_in_buf
+            ch_last = (ch_id+1)*n_ts_in_buf if (ch_id+1)*n_ts_in_buf < len(files) else len(files)
+            files_chunk = files[ch_frst:ch_last]
+            chunk_meta["chunk_id"] = ch_id
+            chunk_meta["chunk_frst"] = ch_frst
+            chunk_meta["chunk_last"] = ch_last
+            chunk_meta["chunk_size"] = ch_last - ch_frst
+
+            for i_f, file in enumerate(files_chunk):
+                for varname in varnames:
+                    vardata[varname][:,:,i_f] = read_from_file(file, varname, cast_to, start, count, vardata[varname][:,:,i_f])       # TODO: Modify read_from_file to read multiple variables on file open
+
+            # for varname in varnames:
+                # chunk_meta["checksum"][varname] = compute_checksum(vardata[varname], checksum_method)   # TODO: Need to test, turn on later, one checksum per var
+
+            q.put((chunk_meta, vardata))
+    except Exception as e:
+        q.put(("__ERROR__", str(e)))
+    finally:  # Sentinel to signal end of stream
+        q.put(None)
+
+
+# ---- Other Utilities ----
+def get_ts_count_fits_in_buffer(files: list, variables: str, count: list = [], cast_to: str = "") -> (int, int):
+    # This function makes assumptions in line with the required usage of this server (guards check for this):
+    # 1) all files in 'files' have the same variables (i.e. they are timestep files of the same type - f3d, 3d, 2d, fsourcediag, etc)
+    vars = get_available_variables(files[0])
+
+    totmemsize = 0            # One timestep's total memory footprint for all requested vars with requested count, or all elems if count == []
+    for vstr in variables:
+        var = vars[vstr]
+
+        if count == []:
+            count = var["Shape"]
+
+        _, varmemsize = map_adios_type_to_numpy(cast_to if cast_to is not None else var["Type"])
+
+        for c in count:
+            varmemsize *= c
+
+        totmemsize += varmemsize
+
+    buf = DATAMAN_BUFSIZE
+    ts_in_buf = min(int(buf / totmemsize), len(files))
+    steps = int(len(files)/ts_in_buf)
+    if len(files) % ts_in_buf and ts_in_buf < len(files):
+        steps += 1
+
+    log.debug(f"Number of ts in buf: {ts_in_buf}, tot ts: {len(files)}, steps: {steps}, buf size: {buf}")
+
+    return ts_in_buf, steps, vars
 
 def get_available_variables(file: str) -> adios2.Variable:
     # Want temp reader since we use begin step
@@ -297,47 +308,73 @@ def get_available_variables(file: str) -> adios2.Variable:
 
     io, en = safe_close_bp(io, eng)
 
-    return variables  # leave as strings - we'll cast on client
+    try:  # Overwrite string values with cast values, where appropriate
+        for key, _ in variables.items():
+            variables[key]['AvailableStepsCount'] = int(variables[key]['AvailableStepsCount'])
+            variables[key]['SingleValue'] = True if variables[key]['SingleValue'].lower() == "true" else False
+            if not variables[key]['SingleValue']:
+                variables[key]['Shape'] = [int(item.strip()) for item in variables[key]['Shape'].split(',')]
+            else:
+                variables[key]['Shape'] = [1, ]
+            if variables[key]['Type'] == 'double' or variables[key]['Type'] == 'float':
+                variables[key]['Max'] = float(variables[key]['Max'])
+                variables[key]['Min'] = float(variables[key]['Min'])
+            elif variables[key]['Type'] == 'int64_t' or variables[key]['Type'] == 'int32_t':
+                variables[key]['Max'] = int(variables[key]['Max'])
+                variables[key]['Min'] = int(variables[key]['Min'])
+    except Exception as e:
+        log.exception(str(e))  # Not fatal if fail - string / other type can still return - have the caller deal with it
+
+    return variables
 
 def map_adios_type_to_numpy(adios_type: str):
+    sz = 8
     match adios_type:
         case "double":
             np_type = np.float64
         case "float":
             np_type = np.float32
+            sz = 4
         case "int64_t":
             np_type = np.int64
         case "uint64_t":
             np_type = np.uint64
         case "int32_t":
             np_type = np.int32
+            sz = 4
         case "uint32_t":
             np_type = np.uint32
+            sz = 4
         case "int16_t":
             np_type = np.int16
+            sz = 2
         case "uint16_t":
             np_type = np.uint16
+            sz = 2
         case "int8_t":
             np_type = np.int8
+            sz = 1
         case "uint8_t":
             np_type = np.uint8
+            sz = 1
         case "complex_float":
             np_type = np.complex64
         case "complex_double":
             np_type = np.complex128
+            sz = 16
         case "string":
             np_type = str
         case _:
             log.warning(f"unknown adios_type: {adios_type}.  Using double")
             np_type = np.float64
 
-    return np_type
+    return np_type, sz
 
 
 #
 # ---------------- Request Handling Utilities ----------------
 #
-def receive_control_signal(conn: socket.socket, timeout: float = 10.0, raise_on_error: bool = True) -> dict:
+def receive_control_signal(conn: socket.socket, timeout: float = DEFAULT_TIMEOUT, raise_on_error: bool = True) -> dict:
     data = b""
     conn.settimeout(timeout)
     while True:
@@ -379,55 +416,164 @@ def receive_control_signal(conn: socket.socket, timeout: float = 10.0, raise_on_
 
     return sig
 
-def send_control_signal(conn: socket.socket, signal: dict, is_ack: bool = True, raise_on_error: bool = True) -> dict:
+def send_control_signal(conn: socket.socket, signal: dict, is_ack: bool = True, raise_on_error: bool = True, timeout: float = DEFAULT_TIMEOUT) -> dict:
+    log.debug(f"Sending control signal: {signal}, " + "is ack so no response expected" if is_ack else "expecting response....")
+    conn.settimeout(timeout)
     conn.sendall((json.dumps(signal) + "\n").encode("utf-8"))
     ack = {"status":"ok"}
     if not is_ack:   # If it's not an ack, need to wait for the ack
-        ack = receive_control_signal(conn, 10.0, raise_on_error)   # receive_control_signal checks ack automatically
+        ack = receive_control_signal(conn, timeout, raise_on_error)   # receive_control_signal checks ack automatically
     return ack
 
-
-def validate_request(req: dict) -> (bool, str):
+def parse_request(req: dict) -> dict:
     """Basic validation for required fields."""
+    log.debug(f"Parsing request {req}")
     if not isinstance(req, dict):
-        return False, "request must be a dict"
-    required = ["stream", "file", "variables"]
-    for r in required:
-        if r not in req:
-            return False, f"Missing field '{r}', all required fields: {required}, request: {req}"
-    return True, f"Request validated.  Processing."
+        raise ValueError("Request must be a dict")
+
+    reqd_all = ["stream", "variables"]  # All requests must have
+    missing = [r for r in reqd_all if r not in req]
+    if missing:
+        raise ValueError(f"Missing keys '{missing}', all required keys: {reqd_all}, request keys: {req.keys()}")
+
+    if not isinstance(req["variables"], list) or not all(isinstance(v,str) for v in req["variables"]):  # second cond also true if list is empty
+        raise ValueError("Variables must be a list of string(s)")
+
+    if len(req["variables"]) == 0:  # Allow caller to request all variables by specifying an empty list or list with only empty string
+        req["variables"] = [""]     # Also ensure req["variables"][0] exists
+
+    # return (idx, val, type) for all values that don't conform to the expected type
+    f_bad = lambda vals, exp_type : [(i,f,type(f)) for i,f in enumerate(vals) if not isinstance(f,exp_type)]
+
+    # If the request is for variables data from file(s), then req must have either:
+    # 1) "files" list of strings
+    # 2) "prefix" string ("xgc.f3d.", etc), "folder" string, "numbers" list of ints
+    # 3) "prefix" string, "folder" string, "range_start" int, "range_end" int, "range_stride" int
+    # Note: this case also applies to "files_metadata", by design
+    if req["variables"][0] not in STREAM_METADATA:  # Then variables are to be read from file
+        # Handle prefix and folder - ensure correct trailing characters
+        if "prefix" in req and req["prefix"][-1] != ".":
+            req["prefix"] = req["prefix"] + "."
+        if "folder" in req and not (req["folder"][-1] == "/" or req["folder"][-1] == "\\"):
+            req["folder"] = req["folder"] + "/"
+
+        prefix_pattern = re.compile(r"^xgc\..*\.$")
+        if "prefix" in req and not prefix_pattern.match(req["prefix"]):  # If file prefix does not match pattern "xgc.*."
+            raise ValueError(f"Prefix '{req['prefix']}' is not a valid prefix of the form 'xgc.*.")
+
+        # Check for valid request and make different types consistent
+        if "files" in req and isinstance(req["files"], list):
+            illegal = ["prefix", "folder", "numbers", "range_start", "range_end", "range_stride"]
+            if any(v in req for v in illegal):
+                raise ValueError(f"If 'files' is specified, all other fields indicating timestep numbers must not be specified (e.g. {illegal})")
+            if not all(isinstance(f, str) for f in req["files"]):
+                raise ValueError(f"All elements of list 'files' must be of type str, but not all are - wrong ones: (idx,'file',type): {f_bad(req["files"], str)}")
+            # XGC.<type>.#####.bp - i.e. timestep files - if one is a timestep file, all others must be the same type of timestep file
+            if (len(req["files"]) > 1 and re.fullmatch(r"xgc\.[^.]+\.\d{5}\.bp", os.path.basename(req["files"][0])) and
+                not all(os.path.basename(f).split('.')[1] == os.path.basename(req["files"][0]).split('.')[1] for f in req["files"])):
+                raise ValueError(f"All timestep files must be of the same type (f3d, 3d, 2d, f2d, fsourcediag, etc)")
+
+        elif "prefix" in req and "folder" in req and "numbers" in req:
+            illegal = ["range_start", "range_end", "range_stride"]
+            if any(v in req for v in illegal):
+                raise ValueError(f"If 'numbers' is specified, can't specify 'range_*' (e.g. {illegal})")
+            if not isinstance(req["prefix"], str) or not isinstance(req["folder"], str) or not isinstance(req["numbers"], list):
+                raise ValueError(f"'prefix' and 'folder' must be a string, 'numbers' must be a list of ints")
+            if not all(isinstance(n, int) for n in req["numbers"]):
+                raise ValueError(f"All elements of list 'numbers' must be ints, but not all are - wrong ones: (idx,'number',type): {f_bad(req['numbers'], int)}")
+
+            req["files"] = [(req["folder"] + req["prefix"] + f"{n:05d}" + ".bp") for n in req["numbers"]]
+        elif "prefix" in req and "folder" in req and "range_start" in req and "range_end" in req and "range_stride" in req:
+            illegal = ["numbers"]
+            if any(v in req for v in illegal):
+                raise ValueError(f"If 'range*' are specified, can't specify 'numbers'")
+            if (not isinstance(req["prefix"], str) or not isinstance(req["folder"], str) or not isinstance(req["range_start"], int)
+                or not isinstance(req["range_end"], int) or not isinstance(req["range_stride"], int)):
+                raise ValueError(f"'prefix' and 'folder' must be a string, 'range_start', 'range_end', and 'range_stride' must be ints'")
+
+            req["numbers"] = list(range(req["range_start"], req["range_end"]+req["range_stride"], req["range_stride"]))  # works whether stride is pos or neg
+            req["files"] = [(req["folder"] + req["prefix"] + f"{n:05d}" + ".bp") for n in req["numbers"]]                # assumes range is endpoint inclusive
+        else:
+            raise ValueError(f"Unable to deduce files requested.  Received req: {req}")
+
+        req.pop("range_start", None)       # leave only a list of files
+        req.pop("range_end", None)
+        req.pop("range_stride", None)
+        req.pop("folder", None)
+        req.pop("prefix", None)
+    #else: # Nothing needs changing with stream metadata - presence of "variables" and "stream" already checked for
+
+    if req["variables"] == [""]:
+        req["variables"] = [get_available_variables(req["files"][0]).keys()]
+
+    return req
 
 def handle_request(req: dict) -> dict:
     """Process a full request with one file/timestep, potentially many variables.  Assumes request is valid - this is the caller's responsibility"""
     try:
         io = AD.declare_io(req["stream"])
+        io.set_engine("DataMan")
+        io.set_parameters({"IPAddress": CONTROL_HOST,
+                           "Port": str(DATAMAN_PORT),
+                           "Timeout": DATAMAN_TIMEOUT,
+                           "RendezvousReaderCount": "1",
+                           "MaxStepBufferSize": str(DATAMAN_BUFSIZE),
+                           "TransportMode": "reliable"})
 
         stream = req["stream"]
-        file = req["file"]    # It is the caller's responsibility to request BASE_FOLDER or know it in advance - this file loc must be right
-        variables = req.get("variables", [""])   # User must specify variables - this is checked in validate_request as a req'd variable
-        if variables == [""]:
-            raise ValueError("Variables cannot be empty")
+        files = req["files"]                     # It is the caller's responsibility to request BASE_FOLDER or know it in advance - file locs must be right
+        variables = req.get("variables")         # User must specify variables - this is checked in parse_request as a req'd variable
+        cast_to = req.get("cast_to", None)
+        # checksum_method = req.get("checksum_method","none")     # if not specified, assume caller doesn't want checksum
+        start = req.get("start",None)  # start at 0 if starts is None
+        count = req.get("count",None)  # count is set to [len(dim)] if counts in None
 
-        starts = req.get("start",None)  # start at 0 if starts is None
-        counts = req.get("count",None)  # count is set to [len(dim)] if counts in None
+        meta = {"status": "ok",        # Template for defining the variable on the stream
+                "chunk_id": 0,
+                "chunk_frst": 0,
+                "chunk_last": 0,
+                "chunk_len": 0 }
 
-        #checksum_method = req.get("checksum_method","")     # if not specified, assume caller doesn't want checksum
-        cast_to = req.get("cast_to",None)
+        n_ts_in_buf, steps, vars = get_ts_count_fits_in_buffer(files, variables, count, cast_to)
 
-        data = []
-        for iv, variable in zip(range(len(variables)), variables):
-            data.append(read_from_file(file, variable, cast_to, starts, counts))
+        # Start separate thread whose job it is to load data to the queue - dataman starts transfer after loaded
+        q = Queue(maxsize=2)
+        file_load_thread = threading.Thread(target=load_data_thread,args=(n_ts_in_buf, steps, vars, q, meta, variables,
+                                                                          files, start, count, cast_to))
+        file_load_thread.start()
 
-        #checksum = compute_checksum(data, checksum_method)   # TODO: Need to test, turn on later, determine how to pass checksums back to client (one per var?)
-        checksum = ""
+        varmeta = io.define_variable("meta", json.dumps(meta))
+        var_list = []
+        buf = {}
+        for varname in variables:
+            shp = vars[varname]["Shape"] + [n_ts_in_buf,]
+            # I really don't like doing this... but in order for data to be written without deadlock/invalid access
+            # the array needs to be specified in advance - specify an empty array, hold onto it
+            np_type, sz_type = map_adios_type_to_numpy(cast_to)
+            buf[varname] = np.zeros(shp, dtype=np_type)
+            var_list.append(io.define_variable(varname, buf[varname], buf[varname].shape, [0]*len(shp), buf[varname].shape, True))
 
-        # ---- Step 2: Write to stream ----
-        meta_step = {
-            "status":"ok",
-            "variables":variables,
-            "checksum":checksum
-        }
-        write_to_stream(io, meta_step, variables, data)
+        log.info(f"Writing meta and data: {variables}")
+        step_idx = -1
+        with adios2.Stream(io, io._name, "w") as stream:
+            for _ in stream.steps(steps):
+                step_idx += 1
+                chunk_data = q.get()
+                if chunk_data is None:
+                    break
+
+                meta, data = chunk_data
+                stream.write(varmeta, json.dumps(meta))
+                for v in var_list:
+                    log.debug(f"Writing variable: {v.name()} to stream, shape: {buf[v.name()].shape}, {v.shape()}, step: {step_idx}")
+                    #buf[v.name()][:,:,0:meta["chunk_size"]] = data[v.name()][:,:,0:meta["chunk_size"]]
+                    #stream.write(v, buf[v.name()])
+                    stream.write(v,data[v.name()])
+
+        if q.get() is not None:
+            raise RuntimeError("Writer appears not to have consumed all data - sentinel 'None' not reached")
+
+        file_load_thread.join()
 
         AD.remove_io(io._name)
 
@@ -448,7 +594,7 @@ def handle_control_connection(conn: socket.socket) -> None:
         log_thread_handle = log.begin_log()
 
         # ---- Step 1: Acquire semaphore ----
-        request_lock = sem.acquire(timeout=10)
+        request_lock = sem.acquire(timeout=DEFAULT_TIMEOUT)
         if not request_lock:
             try:
                 resp = {"status":"error","message":"server busy"}
@@ -460,13 +606,11 @@ def handle_control_connection(conn: socket.socket) -> None:
 
         # ---- Step 2: Receive Request, Validate, and Ack ----
         req = receive_control_signal(conn)
-        valid, msg = validate_request(req)
+        req = parse_request(req)
         # ---- Step 2a: Handle special cases (e.g. request folder, port, etc) ----
         # Check special cases first - file metadata and stream metadata
-        if isinstance(req["variables"], str):
-            req["variables"] = req["variables"].split(',')   # has side effect of assigning string with no ',' to a 1 elem list
         if req["variables"][0].lower() == "file_metadata":
-            msg = get_available_variables(req["file"])
+            msg = get_available_variables(req["files"][0])   # Each file_metadata request is required to be sent separately, more files will just be silently ignored
             send_control_signal(conn, {"status": "ok", "message": msg})
         elif req["variables"][0].lower() == "base_folder":
             send_control_signal(conn, {"status": "ok", "message": BASE_FOLDER})
@@ -480,7 +624,7 @@ def handle_control_connection(conn: socket.socket) -> None:
             send_control_signal(conn, {"status": "ok", "message": VERSION})
         elif req["variables"][0].lower() == "switch_debug":
             global DEBUG
-            DEBUG = not DEBUG
+            DEBUG = req["debug"]      # This isn't checked for in "parse_request", but will throw here if not present
             log.set_debug(DEBUG)
             send_control_signal(conn, {"status": "ok", "message": DEBUG})
         elif req["variables"][0].lower() == "shutdown_server":
@@ -488,32 +632,29 @@ def handle_control_connection(conn: socket.socket) -> None:
             global SERVER_RUNNING     # Kill switch just in case
             SERVER_RUNNING = False
         else:
-            if not Path(req["file"]).exists():
-                send_control_signal(conn, {"status": "error", "message": "file not found"})
-                raise ValueError("File does not exist")
-            else:
-                send_control_signal(conn, {"status":"ok","message":msg})
-
+            for f in req["files"]:
+                if not Path(f).exists():
+                    send_control_signal(conn, {"status": "error", "message": "file not found"})
+                    raise ValueError(f"File not found, {f}")
+            send_control_signal(conn, {"status":"ok","message":"Request validated.  Serving."})
+            global REQUEST_TIMEOUT
+            REQUEST_TIMEOUT = int(len(req["files"])*180/500)  # Need to adjust timeout - larger requests take longer - estimate ~180 sec / 500 files
 
             # ---- Step 3: Handle Request - Read variables from a specified file ----
             future = executor.submit(handle_request, req)
             try:
                 result = future.result(timeout=REQUEST_TIMEOUT)
                 ack = send_control_signal(conn, result, True)  # Wait for ack back so we know when to move to next request
-            #except TimeoutError as e:    # don't think I need this - I'll just do exactly this for all exceptions
-            #    future.cancel()
-            #    resp = {"status":"error","message":"request timed out"}
-            #    send_control_signal(conn, resp, False)
-            #    print(type(e).__name__, e)
+                #log.debug(f"ack received: {ack}")
             except Exception as e:
                 future.cancel()
                 print(type(e).__name__,"dataman_server : ",e)
                 traceback.print_exc()   # not sure if my catching of exceptions, appending text, then rethrowing will prevent accurate traceback...
-                #result = {"status":"error","message":str(e)}
-                #send_control_signal(conn, result)
+                result = {"status":"error","message":str(e)}
+                send_control_signal(conn, result)
         log.info(f"Handled request:")
         log.info(f"\tVariables: {req.get('variables')}")
-        log.info(f"\tFile:      {req.get('file')}")
+        log.info(f"\tNum Files: {len(req.get('files'))}")
         log.info(f"\tStream:    {req.get('stream')}")
     except Exception as e:
         log.exception(f"{type(e).__name__}({e})")

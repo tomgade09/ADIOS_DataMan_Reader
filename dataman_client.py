@@ -18,18 +18,20 @@ from numbers import Number
 from typing import Union
 
 from Log import ADIOSDataManLog
-from dataman_server import receive_control_signal, send_control_signal, compute_checksum, VERSION as SERVER_VERSION, STREAM_METADATA
+from dataman_server import receive_control_signal, send_control_signal, compute_checksum, VERSION as SERVER_VERSION, \
+    STREAM_METADATA, map_adios_type_to_numpy
 
 CONTROL_PORT = int(os.environ.get("DATAMAN_CONTROL_PORT", 50001))
 DATAMAN_PORT = int(os.environ.get("DATAMAN_PORT", 50002))
-DATAMAN_TIMEOUT = "30.0"
+DATAMAN_TIMEOUT = "120.0"
+DEFAULT_TIMEOUT = 20.0
 DEFAULT_CKSUM = "none"
 STREAM_UUID = "client-" + uuid.uuid4().hex[:12]
 RECV_BUF = 16 * 1024
-DATAMAN_BUF = 1024000000
+DATAMAN_BUFSIZE = 128000000
 DEBUG = False
 
-VERSION = "1.0"    # Need a way to check versions - since server functions are imported
+VERSION = "2.0"    # Need a way to check versions - since server functions are imported
 
 log = ADIOSDataManLog(time.time(), "ADIOS2 DataMan Server", DEBUG)
 
@@ -51,10 +53,10 @@ def verify_checksum(data: Union[np.ndarray,list], server_cksum: str, method: str
     if server_cksum != "invalid checksum method specified" and client_cksum != "invalid checksum method specified":
         return client_cksum == server_cksum
     else:  # this else block doesn't say: the data is verified to be wrong - so we simply print a warning and return True
-        log.warning(f"Client and/or server was unable to deduce specified checksum algorithm, client cksum {client_cksum}, server cksum {server_cksum}")
+        log.warning(f"Client and/or server was unable to deduce specified checksum algorithm, method {method}, client cksum {client_cksum}, server cksum {server_cksum}")
         return True
 
-def open_socket_and_connect(server_host: str, timeout: float = 10.0) -> socket.socket:
+def open_socket_and_connect(server_host: str, timeout: float = DEFAULT_TIMEOUT) -> socket.socket:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(timeout)
     s.connect((server_host, CONTROL_PORT))
@@ -77,81 +79,99 @@ def inquire_var_with_timeout(io: adios2.IO, varname: str, timeout: float = 1.0) 
 
     return var
 
-def read_from_stream(io: adios2.IO, server_host: str, varnames: list = None, timeout=10.0) -> dict:
+def read_from_stream(io: adios2.IO, server_host: str, nfiles: int, varnames: list = None, timeout: float = DEFAULT_TIMEOUT) -> dict:
     log.debug(f"IO {io._name}, server_host {server_host}, varnames {varnames}, timeout {timeout}")
 
     io.set_engine("DataMan")
     io.set_parameters({"IPAddress": server_host,
                        "Port": str(DATAMAN_PORT),
                        "Timeout": DATAMAN_TIMEOUT,
+                       "MaxStepBufferSize": str(DATAMAN_BUFSIZE),
                        "Threading": "false"})
 
     data = {}
+    step_idx = -1
     with adios2.Stream(io, io._name, "r") as stream:
         for _ in stream.steps():
+            step_idx += 1
             varmeta = inquire_var_with_timeout(io, "meta", timeout)
-            meta = json.loads(stream.read("meta")) if varmeta is not None else None
-            data["meta"] = meta
+            meta = json.loads(stream.read(varmeta))
+            data[f"meta_step_{step_idx}"] = meta
+            chunk_frst = meta["chunk_frst"]
+            chunk_last = meta["chunk_last"]
+            chunk_size = meta["chunk_size"]    # Included since the last chunk will likely not be full of relevant data - only read the mem that has valid data
 
             for varname in varnames:
-                var = inquire_var_with_timeout(io, varname, timeout)
-
-                if var is None:
+                vardata = inquire_var_with_timeout(io, varname, timeout)
+                np_type, _ = map_adios_type_to_numpy(vardata.type())
+                if vardata is None:
                     raise RuntimeError(f"Failed to inquire variable {varname} from stream")
 
-                shape = var.shape()
-                log.debug(f"Reading variable: {varname} from stream, shape: {shape}")
-                data[varname] = stream.read(var)
+                shape = vardata.shape()
+                if varname not in data:     # TODO: need to handle other non-num types - string is the only one I can think of now - maybe it's not an issue
+                    data[varname] = np.empty(shape[0:2] + [nfiles,], dtype=np_type) + 1.0
+                log.debug(f"Reading variable: {varname} from stream, shape: {shape}, type: {vardata.type()}, step: {step_idx}")
+                #stream.read_in_buffer(vardata,data[varname][:,:,chunk_frst:chunk_last])
+                data[varname][:,:,chunk_frst:chunk_last] = stream.read(vardata, count=shape[0:2] + [chunk_size,], start=[0,0,0])  # Assumption that data sent is 3D
 
     return data
 
-def request_file_data(ad: adios2.Adios, stream: str, server_host: str, file: str, variables: list, start: list = None,
-                      count: list = None, timeout: float = 10.0, checksum_method: str = DEFAULT_CKSUM, cast_to: str = None) -> dict:
-    log.debug(f"server_host: {server_host}, files: {file}, variables: {variables}, starts: {start}, counts: {count}")
+def receive_all_files_all_vars(server_host: str, files: list, variables: list, starts: list = [], counts: list = [], checksum_method: str = "none", cast_to: str = None, timeout: float = DEFAULT_TIMEOUT):
+    stream = STREAM_UUID  # stream unique ID is associated with a server-side DataMan writer object which is destroyed after all data is received
+    ad = adios2.Adios()
 
     try:
         conn = open_socket_and_connect(server_host, timeout)
         io = ad.declare_io(stream)
 
-        if not isinstance(file, str):
-            raise TypeError("Request error: file must be a string")
+        if not isinstance(files, list):
+            raise TypeError("Request error: file must be a list")
         if not isinstance(variables, list) and variables is not None:
             raise TypeError("Request error: variables must be a list or string")
 
         request = {"stream": stream}
 
-        request["file"] = file
+        request["files"] = files
         request["variables"] = variables
-        if start: request["start"] = start
-        if count: request["count"] = count
+        if starts: request["start"] = starts
+        if counts: request["count"] = counts
         request["checksum"] = checksum_method
         if cast_to: request["cast_to"] = cast_to
 
-        send_control_signal(conn, request, False)   # Waits for ACK, checks for success
+        send_control_signal(conn, request, False)  # Waits for ACK, checks for success
 
         # ---- Receive Variables over Dataman ----
-        filedata = read_from_stream(io, server_host, variables)
+        filedata = read_from_stream(io, server_host, len(files), variables)
 
         # We have to invert the normal order here - receive overall "ok" from server (verifies server is tracking transmission completed successfully)
         # Then we have to tell the server it's ok to move to next req / close conn - that's the meaning of "ok" here - not that the data is verified good
         ack = receive_control_signal(conn, timeout, False)  # server's final word: did transmission complete?  don't raise, we need to tell server "ok"
-        #send_control_signal(conn, {"status":"ok","message":"request complete"}, True)
+        # send_control_signal(conn, {"status":"ok","message":"request complete"}, True)
         if ack.get("status") != "ok":
             raise RuntimeError(f"Overall request error.  Server did not send 'status':'ok' at end of transmission: {ack.get('message')}")
+
+        return filedata
     finally:
-        try: ad.remove_io(io._name)    # attempt to remove IO if it has been created
+        try: ad.remove_io(io._name)  # attempt to remove IO if it has been created
         except: pass
         try: conn.close()
         except: pass
 
-    return filedata
 
 def request_files_data(server_host: str, files: Union[str, list], variables: Union[str, list], starts: list = None, counts: list = None,
-                       timeout: float = 10.0, checksum_method: str = DEFAULT_CKSUM, cast_to: str = None) -> dict:
+                       timeout: float = DEFAULT_TIMEOUT, checksum_method: str = DEFAULT_CKSUM, cast_to: str = None) -> dict:
     data = {}
 
     try:
         log_thread_handle = log.begin_log()
+
+        # Need to make sure buffer sizes match up - request bufsize from server and update the global here
+        bufsz = request_dataman_bufsize(server_host)
+        global DATAMAN_BUFSIZE
+        if bufsz != DATAMAN_BUFSIZE:
+            log.debug(f"DataMan buffer size mismatch.  server: {bufsz}, client: {DATAMAN_BUFSIZE}.  Updating client bufsize")
+            DATAMAN_BUFSIZE = bufsz
+
         log.debug(f"server_host: {server_host}, file[0]: {files[0]}, # files: {len(files)}, variables: {variables}, starts: {starts}, counts: {counts}")
 
         # ---- Step 0: Check that client and server scripts are the same version ----
@@ -208,40 +228,10 @@ def request_files_data(server_host: str, files: Union[str, list], variables: Uni
             if is_timestep != f_is_ts(file) or not is_timestep:  # need to be able to count on handling files consistently - variables need to be the same between all handled files
                 raise ValueError("If multiple files are specified, all files must be timesteps (e.g. xgc.*.XXXXX.bp).  Put other files in other requests")
             if is_timestep and f_ftype(file) != file_type:
-                    raise ValueError("All timestep files must be of same type (3d, f3d, 2d, fsourcediag, etc)")
+                raise ValueError("All timestep files must be of same type (3d, f3d, 2d, fsourcediag, etc)")
 
-        # ---- Step 2: Request each file's variable data from server ----
-        stream = STREAM_UUID  # stream unique ID is associated with a server-side DataMan writer object which is destroyed after all data is received
-        ad = adios2.Adios()
-
-        for it, file in zip(range(len(files)), files):
-            log.debug(f"File {it}: {file}")
-
-            filedata = request_file_data(ad, stream, server_host, file, variables, starts, counts, timeout, checksum_method, cast_to)
-
-            if is_timestep:  # 1 step per variable with server failure if more is required, so vardata is a list that's 1 element long per variable
-                if "meta" not in data:
-                    data["meta"] = []
-                if "meta" in filedata:     # Sometimes this can fail for some reason - synchronization issue?
-                    data["meta"].append(filedata["meta"])  # list
-                else:
-                    data["meta"].append({"status":"failed","msg":f"stream did not receive meta for this file {file}"})
-
-                for var in variables:
-                    if var not in data:
-                        shp = filedata[var].shape
-                        shp = (shp + (1,)) if len(shp) == 1 else shp  # guarantee two dims so below appends a third dim - output_dim == 3 always
-                        shp = shp[0:2] + (len(files),)                # np arrays usually come back with 3 dims - and the third dim == 1
-                        data[var] = np.zeros(shp, filedata[var].dtype) # if server fails to cast properly, still returns whatever is sent
-
-                    if var not in filedata:
-                        log.error(f"Varname {var} not in filedata, keys: {filedata.keys()}")
-
-                    if filedata[var].shape[2] > 1:
-                        raise ValueError("Stream returned data's (corresponding to one timestep file) 3rd dim (reserved for timesteps) is > 1")
-                    data[var][:, :, it] = filedata[var][:,:,0]      # np array - server does casting, so we don't have to cast to cast_to here
-            else:  # make dict of dicts
-                data[file] = filedata
+        # ---- Step 2: Request variable data in all files from server ----
+        data = receive_all_files_all_vars(server_host, files, variables, starts, counts, checksum_method, cast_to, timeout)
 
     except Exception as e:  # No matter what, we need to return something
         log.exception(f"{type(e).__name__}({e})")
@@ -253,7 +243,7 @@ def request_files_data(server_host: str, files: Union[str, list], variables: Uni
 
     return data
 
-def request_stream_metadata(server_host: str, stream_var: str, timeout: float = 10.0) -> str:
+def request_stream_metadata(server_host: str, stream_var: str, timeout: float = DEFAULT_TIMEOUT) -> str:
     data = ""
     try:
         log_thread_handle = log.begin_log()
@@ -269,8 +259,10 @@ def request_stream_metadata(server_host: str, stream_var: str, timeout: float = 
         stream = STREAM_UUID
         request = {}
         request["stream"] = stream
-        request["file"] = "dummy.bp"
+        request["files"] = "dummy.bp"
         request["variables"] = [stream_var]    # STREAM_METADATA = ["base_folder","dataman_port","dataman_bufsize","dataman_timeout","server_version","shutdown_server","switch_debug"]
+        if stream_var == "switch_debug":
+            request["debug"] = DEBUG
 
         s = open_socket_and_connect(server_host)
         ret = send_control_signal(s, request, False)
@@ -290,7 +282,7 @@ def request_stream_metadata(server_host: str, stream_var: str, timeout: float = 
 
     return data
 
-def request_files_metadata(server_host: str, files: list, timeout: float = 10.0) -> dict:
+def request_files_metadata(server_host: str, files: list, timeout: float = DEFAULT_TIMEOUT) -> dict:
     data = {}
 
     try:
@@ -304,32 +296,13 @@ def request_files_metadata(server_host: str, files: list, timeout: float = 10.0)
         for file in files:
             request = {}
             request["stream"] = stream
-            request["file"] = file
+            request["files"] = [file]
             request["variables"] = ["file_metadata"]
 
             s = open_socket_and_connect(server_host, timeout)    # need to open socket for each file requested
             ret = send_control_signal(s, request, False)
 
-            filedata = ret.get("message")
-
-            try:  # Overwrite string values with cast values, where appropriate
-                for key, _ in filedata.items():
-                    filedata[key]['AvailableStepsCount'] = int(filedata[key]['AvailableStepsCount'])
-                    filedata[key]['SingleValue'] = bool(filedata[key]['SingleValue'])
-                    if not filedata[key]['SingleValue']:
-                        filedata[key]['Shape'] = [int(item.strip()) for item in filedata[key]['Shape'].split(',')]
-                    else:
-                        filedata[key]['Shape'] = [1,]
-                    if filedata[key]['Type'] == 'double':
-                        filedata[key]['Max'] = float(filedata[key]['Max'])
-                        filedata[key]['Min'] = float(filedata[key]['Min'])
-                    elif filedata[key]['Type'] == 'int32_t':
-                        filedata[key]['Max'] = int(filedata[key]['Max'])
-                        filedata[key]['Min'] = int(filedata[key]['Min'])
-            except Exception as e:
-                log.exception(str(e))   # Not fatal if fail - string / other type can still return - have the caller deal with it
-
-            data[file] = filedata
+            data[file] = ret.get("message")
 
             s.close()
     except Exception as e:
@@ -344,31 +317,29 @@ def request_files_metadata(server_host: str, files: list, timeout: float = 10.0)
 
     return data   # Returns to caller - isn't sent as a control signal
 
-def request_base_folder(server_host: str, timeout: float = 10.0) -> str:
+def request_base_folder(server_host: str, timeout: float = DEFAULT_TIMEOUT) -> str:
     return request_stream_metadata(server_host, "base_folder", timeout)
 
-def request_dataman_port(server_host: str, timeout: float = 10.0) -> str:
+def request_dataman_port(server_host: str, timeout: float = DEFAULT_TIMEOUT) -> str:
     return request_stream_metadata(server_host, "dataman_port", timeout)
 
-def request_dataman_bufsize(server_host: str, timeout: float = 10.0) -> str:
+def request_dataman_bufsize(server_host: str, timeout: float = DEFAULT_TIMEOUT) -> str:
     return request_stream_metadata(server_host, "dataman_bufsize", timeout)
 
-def request_dataman_timeout(server_host: str, timeout: float = 10.0) -> str:
+def request_dataman_timeout(server_host: str, timeout: float = DEFAULT_TIMEOUT) -> str:
     return request_stream_metadata(server_host, "dataman_timeout", timeout)
 
-def request_server_version(server_host: str, timeout: float = 10.0) -> str:
+def request_server_version(server_host: str, timeout: float = DEFAULT_TIMEOUT) -> str:
     return request_stream_metadata(server_host, "server_version", timeout)
 
-def shutdown_server(server_host: str, timeout: float = 10.0) -> str:
+def shutdown_server(server_host: str, timeout: float = DEFAULT_TIMEOUT) -> str:
     return request_stream_metadata(server_host, "shutdown_server", timeout)
 
-def debug_message_switch(server_host: str, debug: bool = True, timeout: float = 10.0) -> str:
-    ack = request_stream_metadata(server_host, "switch_debug", timeout)
-    if ack != debug:  # this call is just a switch - if it was already set to debug, need to switch again
-        ack = request_stream_metadata(server_host, "switch_debug", timeout)
+def debug_message_switch(server_host: str, debug: bool = True, timeout: float = DEFAULT_TIMEOUT) -> str:
     global DEBUG
-    DEBUG = debug     # wait until success ack to set here
+    DEBUG = debug
     log.set_debug(DEBUG)
+    ack = request_stream_metadata(server_host, "switch_debug", timeout)  # ack contains value of DEBUG global on server
     return ack
 
 def get_filename_from_int_list(prefix: str, int_list: list, postfix: str) -> list:
@@ -378,15 +349,10 @@ def get_filename_from_int_list(prefix: str, int_list: list, postfix: str) -> lis
 # For debugging, remove later
 if __name__ == "__main__":
     try:
-        #print(request_server_version('10.4.57.16'))
-        #print(request_dataman_port('10.4.57.16'))
-        #print(request_dataman_timeout('10.4.57.16'))
-        #print(request_dataman_bufsize('10.4.57.16'))
-        #print(debug_message_switch('10.4.57.16'))
-        debug_message_switch('10.4.57.16')
-        files = get_filename_from_int_list("/datasets/circ_es_tf_rmp_turb_original_run/xgc.f3d.", list(range(2, 2000, 2)), ".bp")
-        tmp = request_files_data('10.4.57.16', files, ['e_den', 'i_den'], [0, 0], [32, 73908], 10, cast_to='float')
-        #tmp = request_files_data('10.4.57.16', ['/datasets/circ_es_tf_rmp_turb_original_run/xgc.f3d.01000.bp', '/datasets/circ_es_tf_rmp_turb_original_run/xgc.f3d.01002.bp', '/datasets/circ_es_tf_rmp_turb_original_run/xgc.f3d.01004.bp'], ['e_den', 'i_den'], [0,0], [32,73908], 10, cast_to='float')
+        svr = '10.4.57.16'
+        debug_message_switch(svr)
+        files = get_filename_from_int_list("/datasets/circ_es_tf_rmp_turb_original_run/xgc.f3d.", list(range(2, 1000, 2)), ".bp")
+        tmp = request_files_data(svr, files,['e_den', 'i_den'], [0, 0], [32, 73908], DEFAULT_TIMEOUT, cast_to='float')
         print(tmp)
     except KeyboardInterrupt:
         print("Shutting down")
