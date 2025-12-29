@@ -218,7 +218,7 @@ def read_from_file(fname: str, varnames: list, cast_to: str = None, start: list 
                     ct = count
 
                 # cast_to evaluates to same for each step, some duplication here, but need the file open and step started, and it's cheap enough
-                cast_to, _ = map_adios_type_to_numpy(cast_to if cast_to is not None else var.type())
+                cast_to = map_adios_type_to_numpy(cast_to if cast_to is not None else var.type())
                 if buf is not None:
                     log.debug(f"Reading into buffer start: {st}, count: {ct}, var: {varname} from file: {fname} step: {stream.current_step()}")
                     #stream.read_in_buffer(var, buf, start=st, count=ct)
@@ -248,7 +248,7 @@ def load_data_thread(n_ts_in_buf: int, chunks: int, vars: dict, q: Queue, meta: 
             nbytes = 0
             for varname in varnames:
                 shp = fix_shape(vars[varname]["Shape"])
-                np_type, _ = map_adios_type_to_numpy(cast_to)
+                np_type = map_adios_type_to_numpy(cast_to)
                 vardata[varname] = np.zeros(shape=shp + [n_ts_in_buf,], dtype=np_type)
                 nbytes += vardata[varname].nbytes
 
@@ -297,7 +297,8 @@ def get_ts_count_fits_in_buffer(files: list, variables: str, count: list = [], c
         if count == []:
             count = var["Shape"]
 
-        _, varmemsize = map_adios_type_to_numpy(cast_to if cast_to is not None else var["Type"])
+        cast_to = map_adios_type_to_numpy(cast_to if cast_to is not None else var["Type"])
+        varmemsize = cast_to.itemsize
 
         for c in count:
             varmemsize *= c
@@ -347,7 +348,8 @@ def get_available_variables(file: str) -> adios2.Variable:
     return variables
 
 def map_adios_type_to_numpy(adios_type: str):
-    sz = 8
+    if isinstance(adios_type, type) and issubclass(adios_type, np.number):
+        return adios_type
     match adios_type:
         case "double":
             np_type = np.float64
@@ -387,7 +389,7 @@ def map_adios_type_to_numpy(adios_type: str):
             log.warning(f"unknown adios_type: {adios_type}.  Using double")
             np_type = np.float64
 
-    return np_type, sz
+    return np_type
 
 
 #
@@ -568,7 +570,7 @@ def handle_request(req: dict) -> dict:
             shp = vars[varname]["Shape"] + [n_ts_in_buf,]
             # I really don't like doing this... but in order for data to be written without deadlock/invalid access
             # a properly sized array needs to be specified in advance - specify an empty array of the right type
-            np_type, sz_type = map_adios_type_to_numpy(cast_to)
+            np_type = map_adios_type_to_numpy(cast_to)
             buf[varname] = np.empty(shp, dtype=np_type)
             var_list.append(io.define_variable(varname, buf[varname], buf[varname].shape, [0]*len(shp), buf[varname].shape, True))
             # Note: client expects that the shape of the array stays constant - client only inquire_variable()'s once per variable

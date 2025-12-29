@@ -118,7 +118,7 @@ def read_from_stream(io: adios2.IO, server_host: str, nfiles: int, varnames: lis
             for iv,(varname,vardata) in enumerate(zip(varnames,vars)):
                 if vardata is None:
                     raise RuntimeError(f"Failed to inquire variable {varname} from stream")
-                np_type, _ = map_adios_type_to_numpy(vardata.type())
+                np_type = map_adios_type_to_numpy(vardata.type())
 
                 shape = vardata.shape()
                 if shape != vars_shp[iv]:  # See above comment about implied contract with server
