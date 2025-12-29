@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError
 
 from Log import ADIOSDataManLog
 
-VERSION = "2.0"
+VERSION = "2.1"
 
 #
 # ---------------- Configuration ----------------
@@ -39,7 +39,7 @@ DATAMAN_BUFSIZE = 128000000
 DATAMAN_TIMEOUT = "120.0"
 DEFAULT_TIMEOUT = 20.0      # for sockets and semaphore
 BASE_FOLDER = "/datasets/"  # name of base folder mounted to docker container
-STREAM_METADATA = ["base_folder","dataman_port","dataman_bufsize","dataman_timeout","server_version","shutdown_server","switch_debug"]
+STREAM_METADATA = ["base_folder","dataman_port","dataman_bufsize","dataman_timeout","server_version","shutdown_server","is_debug"]
 SERVER_RUNNING = True
 DEBUG = False
 
@@ -96,7 +96,7 @@ def fix_start_count(shp: Union[tuple, list], start: list, count: list) -> (list,
     #           - Then just insert 1, 0 for count, start, respectively, at that location to "pad"
     #       - ERROR!!:        else:  no matter how you slice it, this is just wrong
     # Note, with how the writer writes as of now, the 2) case shouldn't execute
-    #log.debug(f"Initial shp: {shp}, start: {start}, count: {count}")
+    log.debug(f"Initial shp: {shp}, start: {start}, count: {count}")
 
     fail = False
     # 1) doesn't need any fixing
@@ -129,7 +129,7 @@ def fix_start_count(shp: Union[tuple, list], start: list, count: list) -> (list,
         if s < 0 or c <= 0 or (s + c) > dimlen:
             raise ValueError(f"Out of bounds on dim {dim}: start {s} count {c} dimlen {dimlen}")
 
-    #log.debug(f"Final start: {start}, count: {count}")
+    log.debug(f"Final start: {start}, count: {count}")
 
     return start, count
 
@@ -142,7 +142,7 @@ def safe_open_bp(path: str) -> (adios2.IO, adios2.Engine):
             raise FileNotFoundError(f"BP file not found: {path}")
         io = AD.declare_io(uuid.uuid4().hex[:12])
         en = io.open(path, adios2.Mode.Read)
-        log.info(f"Opened BP file: {path}")
+        log.debug(f"Opened BP file: {path}")
         return io, en
 
 def safe_close_bp(io: adios2.IO, en: adios2.Engine) -> None:
@@ -167,8 +167,6 @@ def fix_shape(shp: tuple) -> tuple:
     return shp
 
 def process_stream_data(fname: str, varname: str, data_list: list, cast_to: str) -> np.ndarray:
-    log.debug(f"Shape data_list[0]: {data_list[0].shape}, cast_to: {cast_to}")
-
     shp = fix_shape(data_list[0].shape) + (1,)
 
     if len(data_list) > 1:  # multiple steps per variable per file - treat as column-wise data
@@ -194,7 +192,7 @@ def process_stream_data(fname: str, varname: str, data_list: list, cast_to: str)
 
     return data
 
-def read_from_file(fname: str, varname: str, cast_to: str = None, start: list = None, count: list = None, buf: np.ndarray = None) -> Union[np.ndarray, list]:
+def read_from_file(fname: str, varnames: list, cast_to: str = None, start: list = None, count: list = None, buf: dict = None) -> Union[np.ndarray, list]:
     # ---- Step 1: Check inputs ----
     if ((start is None and count is not None) or (count is None and start is not None) or
             (count is not None and start is not None and len(count) != len(start))):
@@ -209,25 +207,27 @@ def read_from_file(fname: str, varname: str, cast_to: str = None, start: list = 
     data_list = []
     with adios2.Stream(fname, "r") as stream:
         for s in stream.steps():
-            var = stream.inquire_variable(varname)
-            shp = var.shape()
+            for varname in varnames:
+                var = stream.inquire_variable(varname)
+                shp = var.shape()
 
-            if start != [] and count != []:  # else, just the default of reading everything in the variable
-                st, ct = fix_start_count(shp, start, count)
-            else:
-                st = start
-                ct = count
+                if start != [] and count != []:  # else, just the default of reading everything in the variable
+                    st, ct = fix_start_count(shp, start, count)
+                else:
+                    st = start
+                    ct = count
 
-            # cast_to evaluates to same for each step, some duplication here, but need the file open and step started, and it's cheap enough
-            cast_to, _ = map_adios_type_to_numpy(cast_to if cast_to is not None else var.type())
-            #log.info(f"Reading start: {st}, count: {ct}, var: {varname} from file: {fname} step: {stream.current_step()}")
-            if buf is not None:
-                #stream.read_in_buffer(var, buf, start=st, count=ct)
-                buf = stream.read(var, start=st, count=ct)
-            else:
-                data_list.append(stream.read(var, start=st, count=ct))
+                # cast_to evaluates to same for each step, some duplication here, but need the file open and step started, and it's cheap enough
+                cast_to, _ = map_adios_type_to_numpy(cast_to if cast_to is not None else var.type())
+                if buf is not None:
+                    log.debug(f"Reading into buffer start: {st}, count: {ct}, var: {varname} from file: {fname} step: {stream.current_step()}")
+                    #stream.read_in_buffer(var, buf, start=st, count=ct)
+                    buf[varname] = stream.read(var, start=st, count=ct)
+                else:
+                    log.debug(f"Reading start: {st}, count: {ct}, var: {varname} from file: {fname} step: {stream.current_step()}")
+                    data_list.append(stream.read(var, start=st, count=ct))
 
-    if buf is not None:  # No postprocessing need
+    if buf is not None:  # No postprocessing needed
         return buf
 
     # ---- Step 3: Post process data, if not string ----
@@ -239,12 +239,18 @@ def read_from_file(fname: str, varname: str, cast_to: str = None, start: list = 
 def load_data_thread(n_ts_in_buf: int, chunks: int, vars: dict, q: Queue, meta: dict, varnames: list, files: list, start: list, count: list, cast_to: str):
     try:
         for ch_id in range(chunks):
+            if DEBUG:
+                t0 = time.perf_counter()
+
+            log.debug(f"Reading chunk {ch_id} of {chunks}, n_ts_in_buf: {n_ts_in_buf}, vars: {varnames}, start: {start}, count: {count}, cast_to: {cast_to}")
             chunk_meta = meta.copy()
             vardata = {}                                                                                  # TODO: consider 2-dict ring buffer
+            nbytes = 0
             for varname in varnames:
                 shp = fix_shape(vars[varname]["Shape"])
                 np_type, _ = map_adios_type_to_numpy(cast_to)
                 vardata[varname] = np.zeros(shape=shp + [n_ts_in_buf,], dtype=np_type)
+                nbytes += vardata[varname].nbytes
 
             ch_frst = ch_id*n_ts_in_buf
             ch_last = (ch_id+1)*n_ts_in_buf if (ch_id+1)*n_ts_in_buf < len(files) else len(files)
@@ -254,14 +260,24 @@ def load_data_thread(n_ts_in_buf: int, chunks: int, vars: dict, q: Queue, meta: 
             chunk_meta["chunk_last"] = ch_last
             chunk_meta["chunk_size"] = ch_last - ch_frst
 
+            t1 = time.perf_counter()
+            view = {}
             for i_f, file in enumerate(files_chunk):
                 for varname in varnames:
-                    vardata[varname][:,:,i_f] = read_from_file(file, varname, cast_to, start, count, vardata[varname][:,:,i_f])       # TODO: Modify read_from_file to read multiple variables on file open
+                    view[varname] = vardata[varname][:, :, i_f]
+                read_from_file(file, varnames, cast_to, start, count, view)
+            t2 = time.perf_counter()
+            log.perf(t2-t1, nbytes, "Read data from timesteps' variables from disk into memory, chunk number: %d", ch_id)
 
             # for varname in varnames:
                 # chunk_meta["checksum"][varname] = compute_checksum(vardata[varname], checksum_method)   # TODO: Need to test, turn on later, one checksum per var
+            #t3 = time.perf_counter()
+            #log.perf(t3-t2, nbytes, "Computed checksum of variable data arrays, chunk number: %d", ch_id)
 
             q.put((chunk_meta, vardata))
+            if DEBUG:
+                t4 = time.perf_counter()
+                log.perf(t4-t0, nbytes, "Total time of chunk processing (includes blocking due to full queue, size 2) - allocate zeros array, form meta, read data from disk, put to queue")
     except Exception as e:
         q.put(("__ERROR__", str(e)))
     finally:  # Sentinel to signal end of stream
@@ -287,6 +303,9 @@ def get_ts_count_fits_in_buffer(files: list, variables: str, count: list = [], c
             varmemsize *= c
 
         totmemsize += varmemsize
+
+    if totmemsize > DATAMAN_BUFSIZE:
+        raise RuntimeError(f"Anticipated total memory footprint ({totmemsize} B) of one timestep of all requested variables exceeds DataMan Buffer size ({DATAMAN_BUFSIZE} B).  Set a larger DataMan buffer.")
 
     buf = DATAMAN_BUFSIZE
     ts_in_buf = min(int(buf / totmemsize), len(files))
@@ -548,17 +567,23 @@ def handle_request(req: dict) -> dict:
         for varname in variables:
             shp = vars[varname]["Shape"] + [n_ts_in_buf,]
             # I really don't like doing this... but in order for data to be written without deadlock/invalid access
-            # the array needs to be specified in advance - specify an empty array, hold onto it
+            # a properly sized array needs to be specified in advance - specify an empty array of the right type
             np_type, sz_type = map_adios_type_to_numpy(cast_to)
-            buf[varname] = np.zeros(shp, dtype=np_type)
+            buf[varname] = np.empty(shp, dtype=np_type)
             var_list.append(io.define_variable(varname, buf[varname], buf[varname].shape, [0]*len(shp), buf[varname].shape, True))
 
         log.info(f"Writing meta and data: {variables}")
         step_idx = -1
+        nbytes = 0
+        t_dm_sync = time.perf_counter()
         with adios2.Stream(io, io._name, "w") as stream:
+            log.debug("Elapsed time: %2.4f s - Time spent waiting for reader", time.perf_counter()-t_dm_sync)
             for _ in stream.steps(steps):
+                t0_d = time.perf_counter()  # Debug timestep 0 for this loop
                 step_idx += 1
                 chunk_data = q.get()
+                t0 = time.perf_counter()    # Non-debug timestep 0, Used to measure dataman write performance without considering queue waiting
+                log.debug(t0-t0_d, 0, "Elapsed time: %2.4f s - Time waited for queue to be loaded", t0-t0_d)
                 if chunk_data is None:
                     break
 
@@ -569,6 +594,11 @@ def handle_request(req: dict) -> dict:
                     #buf[v.name()][:,:,0:meta["chunk_size"]] = data[v.name()][:,:,0:meta["chunk_size"]]
                     #stream.write(v, buf[v.name()])
                     stream.write(v,data[v.name()])
+                    nbytes += data[v.name()].nbytes
+
+                t1 = time.perf_counter()
+                log.perf(t1-t0, nbytes, "Wrote data to DataMan stream")
+                log.debug("Elapsed time: %2.4f s - Total stream loop time", t1-t0_d)
 
         if q.get() is not None:
             raise RuntimeError("Writer appears not to have consumed all data - sentinel 'None' not reached")
@@ -617,15 +647,22 @@ def handle_control_connection(conn: socket.socket) -> None:
         elif req["variables"][0].lower() == "dataman_port":
             send_control_signal(conn, {"status": "ok", "message": str(DATAMAN_PORT)})
         elif req["variables"][0].lower() == "dataman_bufsize":
-            send_control_signal(conn, {"status": "ok", "message": str(DATAMAN_BUFSIZE)})
+            if "bufsize" in req and isinstance(req["bufsize"], int):        # if this key is in dict, caller wants to set new bufsize, otherwise return existing
+                global DATAMAN_BUFSIZE
+                DATAMAN_BUFSIZE = req["bufsize"]
+            elif "bufsize" in req and not isinstance(req["bufsize"], int):  # caller wants to change bufsize, but didn't specify right type
+                send_control_signal(conn, {"status": "error", "message": f"bufsize is not int, buffer size not changed from {DATAMAN_BUFSIZE}"})
+            else:
+                send_control_signal(conn, {"status": "ok", "message": str(DATAMAN_BUFSIZE)})
         elif req["variables"][0].lower() == "dataman_timeout":
             send_control_signal(conn, {"status": "ok", "message": DATAMAN_TIMEOUT})
         elif req["variables"][0].lower() == "server_version":
             send_control_signal(conn, {"status": "ok", "message": VERSION})
-        elif req["variables"][0].lower() == "switch_debug":
-            global DEBUG
-            DEBUG = req["debug"]      # This isn't checked for in "parse_request", but will throw here if not present
-            log.set_debug(DEBUG)
+        elif req["variables"][0].lower() == "is_debug":
+            if "debug" in req:
+                global DEBUG
+                DEBUG = req["debug"]      # This isn't checked for in "parse_request", but will throw here if not present
+                log.set_debug(DEBUG)
             send_control_signal(conn, {"status": "ok", "message": DEBUG})
         elif req["variables"][0].lower() == "shutdown_server":
             send_control_signal(conn, {"status":"ok", "message":"server shutting down"})

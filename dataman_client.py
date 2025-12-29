@@ -31,7 +31,7 @@ RECV_BUF = 16 * 1024
 DATAMAN_BUFSIZE = 128000000
 DEBUG = False
 
-VERSION = "2.0"    # Need a way to check versions - since server functions are imported
+VERSION = "2.1"    # Need a way to check versions - since server functions are imported
 
 log = ADIOSDataManLog(time.time(), "ADIOS2 DataMan Server", DEBUG)
 
@@ -91,7 +91,11 @@ def read_from_stream(io: adios2.IO, server_host: str, nfiles: int, varnames: lis
 
     data = {}
     step_idx = -1
+    t_tot = 0
+    nbytes = 0
+    t_dm_sync = time.perf_counter()
     with adios2.Stream(io, io._name, "r") as stream:
+        log.debug("Elapsed time: %2.4f s - Time spent waiting for writer", time.perf_counter()-t_dm_sync)
         for _ in stream.steps():
             step_idx += 1
             varmeta = inquire_var_with_timeout(io, "meta", timeout)
@@ -112,7 +116,15 @@ def read_from_stream(io: adios2.IO, server_host: str, nfiles: int, varnames: lis
                     data[varname] = np.empty(shape[0:2] + [nfiles,], dtype=np_type) + 1.0
                 log.debug(f"Reading variable: {varname} from stream, shape: {shape}, type: {vardata.type()}, step: {step_idx}")
                 #stream.read_in_buffer(vardata,data[varname][:,:,chunk_frst:chunk_last])
+
+                t0 = time.perf_counter()
                 data[varname][:,:,chunk_frst:chunk_last] = stream.read(vardata, count=shape[0:2] + [chunk_size,], start=[0,0,0])  # Assumption that data sent is 3D
+                t1 = time.perf_counter()
+
+                t_tot += t1-t0
+                nbytes += data[varname][:,:,chunk_frst:chunk_last].nbytes
+
+            log.perf(t_tot, nbytes, "Read one 'step' of vars from DataMan stream, step: %d", step_idx)
 
     return data
 
@@ -243,7 +255,7 @@ def request_files_data(server_host: str, files: Union[str, list], variables: Uni
 
     return data
 
-def request_stream_metadata(server_host: str, stream_var: str, timeout: float = DEFAULT_TIMEOUT) -> str:
+def request_stream_metadata(server_host: str, stream_var: str, timeout: float = DEFAULT_TIMEOUT, set_val: bool = False):
     data = ""
     try:
         log_thread_handle = log.begin_log()
@@ -260,17 +272,23 @@ def request_stream_metadata(server_host: str, stream_var: str, timeout: float = 
         request = {}
         request["stream"] = stream
         request["files"] = "dummy.bp"
-        request["variables"] = [stream_var]    # STREAM_METADATA = ["base_folder","dataman_port","dataman_bufsize","dataman_timeout","server_version","shutdown_server","switch_debug"]
-        if stream_var == "switch_debug":
+        request["variables"] = [stream_var]    # STREAM_METADATA = ["base_folder","dataman_port","dataman_bufsize","dataman_timeout","server_version","shutdown_server","is_debug"]
+        if set_val and stream_var == "is_debug":
             request["debug"] = DEBUG
+        elif set_val and stream_var == "dataman_bufsize":
+            request["bufsize"] = DATAMAN_BUFSIZE
 
         s = open_socket_and_connect(server_host)
         ret = send_control_signal(s, request, False)
 
-        data = ret.get("message")    # message is expected to be a string
+        data = ret.get("message")    # message may be a variety of types, corresponding to the metadata var data type
 
         if stream_var == "server_version":   # Since we had to skip the check above for "server_version" request
             assert(VERSION == data)
+        if set_val and stream_var == "is_debug":
+            assert(DEBUG == data)
+        elif set_val and stream_var == "dataman_bufsize":
+            assert(DATAMAN_BUFSIZE == data)
     except Exception as e:
         log.exception(f"{type(e).__name__}({e})")
         traceback.print_exc()
@@ -323,7 +341,7 @@ def request_base_folder(server_host: str, timeout: float = DEFAULT_TIMEOUT) -> s
 def request_dataman_port(server_host: str, timeout: float = DEFAULT_TIMEOUT) -> str:
     return request_stream_metadata(server_host, "dataman_port", timeout)
 
-def request_dataman_bufsize(server_host: str, timeout: float = DEFAULT_TIMEOUT) -> str:
+def request_dataman_bufsize(server_host: str, timeout: float = DEFAULT_TIMEOUT) -> int:
     return request_stream_metadata(server_host, "dataman_bufsize", timeout)
 
 def request_dataman_timeout(server_host: str, timeout: float = DEFAULT_TIMEOUT) -> str:
@@ -332,15 +350,23 @@ def request_dataman_timeout(server_host: str, timeout: float = DEFAULT_TIMEOUT) 
 def request_server_version(server_host: str, timeout: float = DEFAULT_TIMEOUT) -> str:
     return request_stream_metadata(server_host, "server_version", timeout)
 
+def request_is_debug(server_host: str, timeout: float = DEFAULT_TIMEOUT) -> bool:
+    return request_stream_metadata(server_host, "is_debug", timeout)
+
 def shutdown_server(server_host: str, timeout: float = DEFAULT_TIMEOUT) -> str:
     return request_stream_metadata(server_host, "shutdown_server", timeout)
 
-def debug_message_switch(server_host: str, debug: bool = True, timeout: float = DEFAULT_TIMEOUT) -> str:
+def set_debug_messages(server_host: str, debug: bool = True, timeout: float = DEFAULT_TIMEOUT) -> bool:
     global DEBUG
     DEBUG = debug
     log.set_debug(DEBUG)
-    ack = request_stream_metadata(server_host, "switch_debug", timeout)  # ack contains value of DEBUG global on server
+    ack = request_stream_metadata(server_host, "is_debug", timeout, True)  # ack contains value of DEBUG global on server
     return ack
+
+def set_dataman_bufsize(server_host: str, bufsize: int, timeout: float = DEFAULT_TIMEOUT) -> str:
+    global DATAMAN_BUFSIZE
+    DATAMAN_BUFSIZE = bufsize
+    return request_stream_metadata(server_host, "dataman_bufsize", timeout, True)
 
 def get_filename_from_int_list(prefix: str, int_list: list, postfix: str) -> list:
     return [(prefix + f"{n:05d}" + postfix) for n in int_list]
@@ -350,7 +376,7 @@ def get_filename_from_int_list(prefix: str, int_list: list, postfix: str) -> lis
 if __name__ == "__main__":
     try:
         svr = '10.4.57.16'
-        debug_message_switch(svr)
+        set_debug_messages(svr)
         files = get_filename_from_int_list("/datasets/circ_es_tf_rmp_turb_original_run/xgc.f3d.", list(range(2, 1000, 2)), ".bp")
         tmp = request_files_data(svr, files,['e_den', 'i_den'], [0, 0], [32, 73908], DEFAULT_TIMEOUT, cast_to='float')
         print(tmp)
