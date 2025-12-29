@@ -298,7 +298,8 @@ def get_ts_count_fits_in_buffer(files: list, variables: str, count: list = [], c
             count = var["Shape"]
 
         cast_to = map_adios_type_to_numpy(cast_to if cast_to is not None else var["Type"])
-        varmemsize = cast_to.itemsize
+        log.debug(f"cast_to is: {cast_to}, itemsize is: {cast_to.itemsize}")
+        varmemsize = int(cast_to.itemsize)
 
         for c in count:
             varmemsize *= c
@@ -719,7 +720,7 @@ def control_listener() -> None:
             conn, addr = s.accept()
             t = threading.Thread(target=handle_control_connection,args=(conn,),daemon=True)
             t.start()
-            print(f"Request handling complete for addr {addr}")
+            log.info(f"Request handling complete for addr {addr}")
             print("")
             print("")
         except Exception as e:  # Treat request exceptions as non-fatal (inside while True) - discard request and keep listening
