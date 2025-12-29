@@ -113,12 +113,12 @@ def read_from_stream(io: adios2.IO, server_host: str, nfiles: int, varnames: lis
                     vars.append(inquire_var_with_timeout(io, varname, timeout))
                     vars_shp.append(vars[-1].shape())
                     if varname not in data:  # TODO: need to handle other non-num types - string is the only one I can think of now - maybe it's not an issue
+                        np_type = map_adios_type_to_numpy(vardata.type())
                         data[varname] = np.empty(vars_shp[-1][0:2] + [nfiles, ], dtype=np_type) + 1.0
 
             for iv,(varname,vardata) in enumerate(zip(varnames,vars)):
                 if vardata is None:
                     raise RuntimeError(f"Failed to inquire variable {varname} from stream")
-                np_type = map_adios_type_to_numpy(vardata.type())
 
                 shape = vardata.shape()
                 if shape != vars_shp[iv]:  # See above comment about implied contract with server
