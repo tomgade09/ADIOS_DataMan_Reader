@@ -91,13 +91,14 @@ def read_from_stream(io: adios2.IO, server_host: str, nfiles: int, varnames: lis
 
     data = {}
     step_idx = -1
-    t_tot = 0
-    nbytes = 0
     t_dm_sync = time.perf_counter()
     with adios2.Stream(io, io._name, "r") as stream:
         log.debug("Elapsed time: %2.4f s - Time spent waiting for writer", time.perf_counter()-t_dm_sync)
         for _ in stream.steps():
+            t_tot = 0
+            nbytes = 0
             step_idx += 1
+
             varmeta = inquire_var_with_timeout(io, "meta", timeout)
             meta = json.loads(stream.read(varmeta))
             data[f"meta_step_{step_idx}"] = meta
