@@ -655,8 +655,7 @@ def handle_control_connection(conn: socket.socket) -> None:
                 DATAMAN_BUFSIZE = req["bufsize"]
             elif "bufsize" in req and not isinstance(req["bufsize"], int):  # caller wants to change bufsize, but didn't specify right type
                 send_control_signal(conn, {"status": "error", "message": f"bufsize is not int, buffer size not changed from {DATAMAN_BUFSIZE}"})
-            else:
-                send_control_signal(conn, {"status": "ok", "message": str(DATAMAN_BUFSIZE)})
+            send_control_signal(conn, {"status": "ok", "message": DATAMAN_BUFSIZE})
         elif req["variables"][0].lower() == "dataman_timeout":
             send_control_signal(conn, {"status": "ok", "message": DATAMAN_TIMEOUT})
         elif req["variables"][0].lower() == "server_version":
