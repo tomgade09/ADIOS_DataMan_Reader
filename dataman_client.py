@@ -280,7 +280,7 @@ def request_stream_metadata(server_host: str, stream_var: str, timeout: float = 
         stream = STREAM_UUID
         request = {}
         request["stream"] = stream
-        request["files"] = "dummy.bp"
+        request["files"] = ["dummy.bp"]
         request["variables"] = [stream_var]    # STREAM_METADATA = ["base_folder","dataman_port","dataman_bufsize","dataman_timeout","server_version","shutdown_server","is_debug"]
         if set_val and stream_var == "is_debug":
             request["debug"] = DEBUG
