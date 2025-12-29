@@ -298,8 +298,7 @@ def get_ts_count_fits_in_buffer(files: list, variables: str, count: list = [], c
             count = var["Shape"]
 
         cast_to = map_adios_type_to_numpy(cast_to if cast_to is not None else var["Type"])
-        log.debug(f"cast_to is: {cast_to}, itemsize is: {cast_to.itemsize}")
-        varmemsize = int(cast_to.itemsize)
+        varmemsize = np.dtype(cast_to).itemsize
 
         for c in count:
             varmemsize *= c
