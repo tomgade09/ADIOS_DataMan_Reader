@@ -90,6 +90,8 @@ def read_from_stream(io: adios2.IO, server_host: str, nfiles: int, varnames: lis
                        "Threading": "false"})
 
     data = {}
+    vars = []
+    vars_shp = []
     step_idx = -1
     t_dm_sync = time.perf_counter()
     with adios2.Stream(io, io._name, "r") as stream:
@@ -106,15 +108,21 @@ def read_from_stream(io: adios2.IO, server_host: str, nfiles: int, varnames: lis
             chunk_last = meta["chunk_last"]
             chunk_size = meta["chunk_size"]    # Included since the last chunk will likely not be full of relevant data - only read the mem that has valid data
 
-            for varname in varnames:
-                vardata = inquire_var_with_timeout(io, varname, timeout)
-                np_type, _ = map_adios_type_to_numpy(vardata.type())
+            if len(vars) == 0:                 # Only inquire_variable once - this implies a contract with server that variable doesn't change size
+                for varname in varnames:
+                    vars.append(inquire_var_with_timeout(io, varname, timeout))
+                    vars_shp.append(vars[-1].shape)
+                    if varname not in data:  # TODO: need to handle other non-num types - string is the only one I can think of now - maybe it's not an issue
+                        data[varname] = np.empty(shape[0:2] + [nfiles, ], dtype=np_type) + 1.0
+
+            for iv,(varname,vardata) in enumerate(zip(varnames,vars)):
                 if vardata is None:
                     raise RuntimeError(f"Failed to inquire variable {varname} from stream")
+                np_type, _ = map_adios_type_to_numpy(vardata.type())
 
                 shape = vardata.shape()
-                if varname not in data:     # TODO: need to handle other non-num types - string is the only one I can think of now - maybe it's not an issue
-                    data[varname] = np.empty(shape[0:2] + [nfiles,], dtype=np_type) + 1.0
+                if shape != vars_shp[iv]:  # See above comment about implied contract with server
+                    raise RuntimeError(f"Shape of variable has changed from initial inquire_variable().  Shape must be constant across steps")
                 log.debug(f"Reading variable: {varname} from stream, shape: {shape}, type: {vardata.type()}, step: {step_idx}")
                 #stream.read_in_buffer(vardata,data[varname][:,:,chunk_frst:chunk_last])
 

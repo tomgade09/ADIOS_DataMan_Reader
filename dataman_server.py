@@ -571,6 +571,7 @@ def handle_request(req: dict) -> dict:
             np_type, sz_type = map_adios_type_to_numpy(cast_to)
             buf[varname] = np.empty(shp, dtype=np_type)
             var_list.append(io.define_variable(varname, buf[varname], buf[varname].shape, [0]*len(shp), buf[varname].shape, True))
+            # Note: client expects that the shape of the array stays constant - client only inquire_variable()'s once per variable
 
         log.info(f"Writing meta and data: {variables}")
         step_idx = -1
