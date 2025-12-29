@@ -111,7 +111,7 @@ def read_from_stream(io: adios2.IO, server_host: str, nfiles: int, varnames: lis
             if len(vars) == 0:                 # Only inquire_variable once - this implies a contract with server that variable doesn't change size
                 for varname in varnames:
                     vars.append(inquire_var_with_timeout(io, varname, timeout))
-                    vars_shp.append(vars[-1].shape)
+                    vars_shp.append(vars[-1].shape())
                     if varname not in data:  # TODO: need to handle other non-num types - string is the only one I can think of now - maybe it's not an issue
                         data[varname] = np.empty(shape[0:2] + [nfiles, ], dtype=np_type) + 1.0
 
