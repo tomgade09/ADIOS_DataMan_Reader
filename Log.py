@@ -192,7 +192,7 @@ class ADIOSDataManLog:
             return
         #self.print_header_maybe()    # Don't want to print header in performance section.  Leaving commented out for awareness
         if pc_time and nbytes:  # at least force caller to specify as 0 if a time isn't part of the call
-            _bps = nbytes / pc_time / 1e6
+            _bps = 8 * nbytes / pc_time / 1e6
             if _bps > 1000:
                 self.logger.perf("Elapsed time: %2.4f s, Gbps: %3.3f - " + msg, pc_time, _bps/1000, *args)
             else:

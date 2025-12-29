@@ -222,7 +222,7 @@ def read_from_file(fname: str, varnames: list, cast_to: str = None, start: list 
                 if buf is not None:
                     log.debug(f"Reading into buffer start: {st}, count: {ct}, var: {varname} from file: {fname} step: {stream.current_step()}")
                     #stream.read_in_buffer(var, buf, start=st, count=ct)
-                    buf[varname] = stream.read(var, start=st, count=ct)
+                    buf[varname][:,:] = stream.read(var, start=st, count=ct)
                 else:
                     log.debug(f"Reading start: {st}, count: {ct}, var: {varname} from file: {fname} step: {stream.current_step()}")
                     data_list.append(stream.read(var, start=st, count=ct))
