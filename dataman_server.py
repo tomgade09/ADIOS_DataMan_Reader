@@ -192,7 +192,7 @@ def process_stream_data(fname: str, varname: str, data_list: list, cast_to: str)
 
     return data
 
-def read_from_file(fname: str, varnames: list, cast_to: str = None, start: list = None, count: list = None, buf: dict = None) -> Union[np.ndarray, list]:
+def read_from_file(io: adios2.IO, fname: str, varnames: list, cast_to: str = None, start: list = None, count: list = None, buf: dict = None) -> Union[np.ndarray, list]:
     # ---- Step 1: Check inputs ----
     if ((start is None and count is not None) or (count is None and start is not None) or
             (count is not None and start is not None and len(count) != len(start))):
@@ -205,7 +205,7 @@ def read_from_file(fname: str, varnames: list, cast_to: str = None, start: list 
 
     # ---- Step 2: Read data, check shapes ----
     data_list = []
-    with adios2.Stream(fname, "r") as stream:
+    with adios2.Stream(io, fname, "r") as stream:
         for s in stream.steps():
             for varname in varnames:
                 var = stream.inquire_variable(varname)
@@ -238,6 +238,7 @@ def read_from_file(fname: str, varnames: list, cast_to: str = None, start: list 
 
 def load_data_thread(n_ts_in_buf: int, chunks: int, vars: dict, q: Queue, meta: dict, varnames: list, files: list, start: list, count: list, cast_to: str):
     try:
+        io = AD.declare_io("reader")
         for ch_id in range(chunks):
             if DEBUG:
                 t0 = time.perf_counter()
@@ -265,7 +266,7 @@ def load_data_thread(n_ts_in_buf: int, chunks: int, vars: dict, q: Queue, meta: 
             for i_f, file in enumerate(files_chunk):
                 for varname in varnames:
                     view[varname] = vardata[varname][:, :, i_f]
-                read_from_file(file, varnames, cast_to, start, count, view)
+                read_from_file(io, file, varnames, cast_to, start, count, view)
             t2 = time.perf_counter()
             log.perf(t2-t1, nbytes, "Read data from timesteps' variables from disk into memory, chunk number: %d", ch_id)
 
@@ -282,6 +283,8 @@ def load_data_thread(n_ts_in_buf: int, chunks: int, vars: dict, q: Queue, meta: 
         q.put(("__ERROR__", str(e)))
     finally:  # Sentinel to signal end of stream
         q.put(None)
+        try: AD.remove_io("reader")
+        except: pass
 
 
 # ---- Other Utilities ----
