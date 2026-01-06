@@ -390,9 +390,9 @@ def get_filename_from_int_list(prefix: str, int_list: list, postfix: str) -> lis
 # For debugging, remove later
 if __name__ == "__main__":
     try:
-        svr = '127.0.0.1'
-        #svr = '10.4.57.16'
-        set_debug_messages(svr)
+        #svr = '127.0.0.1'
+        svr = '10.4.57.16'
+        #set_debug_messages(svr)
         #print(set_dataman_bufsize(svr, 256000000))
         files = get_filename_from_int_list("/datasets/circ_es_tf_rmp_turb_original_run/xgc.f3d.", list(range(2, 2002, 2)), ".bp")
         #tmp = request_files_data(svr, files,['e_den', 'i_den'], [0, 0], [32, 73908], DEFAULT_TIMEOUT, cast_to='float')
