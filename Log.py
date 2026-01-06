@@ -5,6 +5,7 @@ Author: Tom Gade, University of Minnesota
 Date: 04 Dec 2025
 """
 
+import copy
 import logging
 import sys
 import time
@@ -167,12 +168,13 @@ class ADIOSDataManLog:
         _request_t0.reset(token)
 
     def truncate_arg(self, arg):
+        arg_c = copy.deepcopy(arg)
         if (isinstance(arg, list) or isinstance(arg, tuple)) and len(arg) > 2 and len(str(arg)) > 61:
-            arg = str(arg[0:2]) + f" ... (plus {len(arg)-2} more elems)"
+            arg_c = str(arg[0:2]) + f" ... (plus {len(arg)-2} more elems)"
         elif isinstance(arg, dict):
-            for key in arg:
-                arg[key] = self.truncate_arg(arg[key])
-        return arg
+            for key in arg_c:
+                arg_c[key] = self.truncate_arg(arg_c[key])
+        return arg_c
 
     def debug(self, msg, *args):
         if not self._debug:

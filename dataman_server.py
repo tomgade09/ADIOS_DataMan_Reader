@@ -509,6 +509,7 @@ def parse_request(req: dict) -> dict:
                 raise ValueError(f"All elements of list 'numbers' must be ints, but not all are - wrong ones: (idx,'number',type): {f_bad(req['numbers'], int)}")
 
             req["files"] = [(req["folder"] + req["prefix"] + f"{n:05d}" + ".bp") for n in req["numbers"]]
+
         elif "prefix" in req and "folder" in req and "range_start" in req and "range_end" in req and "range_stride" in req:
             illegal = ["numbers"]
             if any(v in req for v in illegal):
@@ -519,6 +520,7 @@ def parse_request(req: dict) -> dict:
 
             req["numbers"] = list(range(req["range_start"], req["range_end"]+req["range_stride"], req["range_stride"]))  # works whether stride is pos or neg
             req["files"] = [(req["folder"] + req["prefix"] + f"{n:05d}" + ".bp") for n in req["numbers"]]                # assumes range is endpoint inclusive
+
         else:
             raise ValueError(f"Unable to deduce files requested.  Received req: {req}")
 
