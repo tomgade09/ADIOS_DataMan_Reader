@@ -31,10 +31,10 @@ def perf(self, msg, *args, **kwargs):
 logging.Logger.perf = perf
 
 class ADIOSDataManLog:
-    def __init__(self, t0: float, name: str, debug: bool = False):
+    def __init__(self, t0: float, name: str, debug: bool = False, perf: bool = True):
         self.t0 = t0
         self._debug = debug
-        self._perf = True
+        self._perf = perf
 
         self.logger = logging.getLogger(name)
         self.logger.propagate = False

@@ -30,10 +30,11 @@ STREAM_UUID = "client-" + uuid.uuid4().hex[:12]
 RECV_BUF = 16 * 1024
 DATAMAN_BUFSIZE = 128000000
 DEBUG = False
+PERF = True
 
 VERSION = "2.1"    # Need a way to check versions - since server functions are imported
 
-log = ADIOSDataManLog(time.time(), "ADIOS2 DataMan Server", DEBUG)
+log = ADIOSDataManLog(time.time(), "ADIOS2 DataMan Client", DEBUG, PERF)
 
 #
 # ---------------- Utility Functions ----------------
@@ -372,6 +373,11 @@ def set_debug_messages(server_host: str, debug: bool = True, timeout: float = DE
     ack = request_stream_metadata(server_host, "is_debug", timeout, True)  # ack contains value of DEBUG global on server
     return ack
 
+def set_client_perf_messages(server_host: str, perf: bool = True, timeout: float = DEFAULT_TIMEOUT) -> bool:
+    global PERF
+    PERF = perf
+    log.set_perf(PERF)
+
 def set_dataman_bufsize(server_host: str, bufsize: int, timeout: float = DEFAULT_TIMEOUT) -> str:
     global DATAMAN_BUFSIZE
     DATAMAN_BUFSIZE = bufsize
@@ -387,7 +393,7 @@ if __name__ == "__main__":
         svr = '10.4.57.16'
         #set_debug_messages(svr)
         #print(set_dataman_bufsize(svr, 256000000))
-        files = get_filename_from_int_list("/datasets/circ_es_tf_rmp_turb_original_run/xgc.f3d.", list(range(2, 1000, 2)), ".bp")
+        files = get_filename_from_int_list("/datasets/circ_es_tf_rmp_turb_original_run/xgc.f3d.", list(range(2, 2000, 2)), ".bp")
         tmp = request_files_data(svr, files,['e_den', 'i_den'], [0, 0], [32, 73908], DEFAULT_TIMEOUT, cast_to='float')
         print(tmp)
     except KeyboardInterrupt:
