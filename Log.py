@@ -11,6 +11,7 @@ import time
 import inspect
 from contextvars import ContextVar
 
+import numpy as np
 
 # =========================
 # CONTEXT-LOCAL REQUEST START TIME
@@ -165,9 +166,19 @@ class ADIOSDataManLog:
         """Call when request handling finishes to reset context."""
         _request_t0.reset(token)
 
+    def truncate_arg(self, arg):
+        if (isinstance(arg, list) or isinstance(arg, tuple)) and len(arg) > 2 and len(str(arg)) > 61:
+            arg = str(arg[0:2]) + f" ... (plus {len(arg)-2} more elems)"
+        elif isinstance(arg, dict):
+            for key in arg:
+                arg[key] = self.truncate_arg(arg[key])
+        return arg
+
     def debug(self, msg, *args):
         if not self._debug:
             return
+        args = tuple(self.truncate_arg(arg) for arg in args)
+
         self.print_header_maybe()
         self.logger.debug(msg, *args, stacklevel=2)
 

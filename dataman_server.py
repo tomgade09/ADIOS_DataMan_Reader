@@ -96,7 +96,7 @@ def fix_start_count(shp: Union[tuple, list], start: list, count: list) -> (list,
     #           - Then just insert 1, 0 for count, start, respectively, at that location to "pad"
     #       - ERROR!!:        else:  no matter how you slice it, this is just wrong
     # Note, with how the writer writes as of now, the 2) case shouldn't execute
-    log.debug(f"Initial shp: {shp}, start: {start}, count: {count}")
+    log.debug("Initial shp: %s, start: %s, count: %s", shp, start, count)
 
     fail = False
     # 1) doesn't need any fixing
@@ -129,7 +129,7 @@ def fix_start_count(shp: Union[tuple, list], start: list, count: list) -> (list,
         if s < 0 or c <= 0 or (s + c) > dimlen:
             raise ValueError(f"Out of bounds on dim {dim}: start {s} count {c} dimlen {dimlen}")
 
-    log.debug(f"Final start: {start}, count: {count}")
+    log.debug("Final start: %s, count: %s", start, count)
 
     return start, count
 
@@ -142,11 +142,11 @@ def safe_open_bp(path: str) -> (adios2.IO, adios2.Engine):
             raise FileNotFoundError(f"BP file not found: {path}")
         io = AD.declare_io(uuid.uuid4().hex[:12])
         en = io.open(path, adios2.Mode.Read)
-        log.debug(f"Opened BP file: {path}")
+        log.debug("Opened BP file: %s", path)
         return io, en
 
 def safe_close_bp(io: adios2.IO, en: adios2.Engine) -> None:
-    log.debug(f"Closing BP file {io._name}")
+    log.debug("Closing BP file %s", {io._name})
 
     en.close()
     AD.remove_io(io._name)
@@ -220,11 +220,11 @@ def read_from_file(io: adios2.IO, fname: str, varnames: list, cast_to: str = Non
                 # cast_to evaluates to same for each step, some duplication here, but need the file open and step started, and it's cheap enough
                 cast_to = map_adios_type_to_numpy(cast_to if cast_to is not None else var.type())
                 if buf is not None:
-                    log.debug(f"Reading into buffer start: {st}, count: {ct}, var: {varname} from file: {fname} step: {stream.current_step()}")
+                    log.debug("Reading into buffer start: %s, count: %s, var: %s from file: %s step: %s", st, ct, varname, fname, stream.current_step())
                     #stream.read_in_buffer(var, buf, start=st, count=ct)
                     buf[varname][:,:] = stream.read(var, start=st, count=ct)
                 else:
-                    log.debug(f"Reading start: {st}, count: {ct}, var: {varname} from file: {fname} step: {stream.current_step()}")
+                    log.debug("Reading start: %s, count: %s, var: %s from file: %s step: %s", st, ct, varname, fname, stream.current_step())
                     data_list.append(stream.read(var, start=st, count=ct))
 
     if buf is not None:  # No postprocessing needed
@@ -243,7 +243,7 @@ def load_data_thread(n_ts_in_buf: int, chunks: int, vars: dict, q: Queue, meta: 
             if DEBUG:
                 t0 = time.perf_counter()
 
-            log.debug(f"Reading chunk {ch_id} of {chunks}, n_ts_in_buf: {n_ts_in_buf}, vars: {varnames}, start: {start}, count: {count}, cast_to: {cast_to}")
+            log.debug("Reading chunk %s of %s, n_ts_in_buf: %s, vars: %s, start: %s, count: %s, cast_to: %s", ch_id, chunks, n_ts_in_buf, varnames, start, count, cast_to)
             chunk_meta = meta.copy()
             vardata = {}                                                                                  # TODO: consider 2-dict ring buffer
             nbytes = 0
@@ -288,7 +288,7 @@ def load_data_thread(n_ts_in_buf: int, chunks: int, vars: dict, q: Queue, meta: 
 
 
 # ---- Other Utilities ----
-def get_ts_count_fits_in_buffer(files: list, variables: str, count: list = [], cast_to: str = "") -> (int, int):
+def get_ts_count_fits_in_buffer(files: list, variables: str, count: list = None, cast_to: str = "") -> (int, int):
     # This function makes assumptions in line with the required usage of this server (guards check for this):
     # 1) all files in 'files' have the same variables (i.e. they are timestep files of the same type - f3d, 3d, 2d, fsourcediag, etc)
     vars = get_available_variables(files[0])
@@ -297,13 +297,15 @@ def get_ts_count_fits_in_buffer(files: list, variables: str, count: list = [], c
     for vstr in variables:
         var = vars[vstr]
 
-        if count == []:
-            count = var["Shape"]
+        if count is None or count == []:
+            varcount = var["Shape"]
+        else:
+            varcount = count
 
         cast_to = map_adios_type_to_numpy(cast_to if cast_to is not None else var["Type"])
         varmemsize = np.dtype(cast_to).itemsize
 
-        for c in count:
+        for c in varcount:
             varmemsize *= c
 
         totmemsize += varmemsize
@@ -317,7 +319,7 @@ def get_ts_count_fits_in_buffer(files: list, variables: str, count: list = [], c
     if len(files) % ts_in_buf and ts_in_buf < len(files):
         steps += 1
 
-    log.debug(f"Number of ts in buf: {ts_in_buf}, tot ts: {len(files)}, steps: {steps}, buf size: {buf}")
+    log.debug("Number of ts in buf: %s, tot ts: %s, steps: %s, buf size: %s", ts_in_buf, len(files), steps, buf)
 
     return ts_in_buf, steps, vars
 
@@ -416,21 +418,21 @@ def receive_control_signal(conn: socket.socket, timeout: float = DEFAULT_TIMEOUT
             raise ValueError("Empty control signal")
         sig = json.loads(s)
 
-        log.debug(f"Received and decoded signal: {sig}")
+        log.debug("Received and decoded signal: %s", sig)
     except:
         # Only attempt to fix the signal if decode fails
         if not isinstance(sig, dict):
-            log.debug(f"Signal did not decode to dict properly.  Trying to find status: ok")
+            log.debug("Signal did not decode to dict properly.  Trying to find status: ok")
             # if something happened to the signal, still try to find "status":"ok" in the str(data)
             if str(data).find('"status":"ok"') > 1 or str(data).find('\\"status\\":\\"ok\\"'):
-                log.debug(f"Found status: ok, despite failure to decode to dict. data: {data}")
+                log.debug("Found status: ok, despite failure to decode to dict. data: %s", data)
                 sig = {"status":"ok","message":data}
             else:
-                log.debug(f"Did not find status:ok in text string.  data: {data}")
+                log.debug("Did not find status:ok in text string.  data: %s", data)
                 sig = {"status":"error","message":str(data)}
         else:
             if "status" not in data:
-                log.debug(f"data decoded to dict properly.  'status' not found.  adding status: error")
+                log.debug("data decoded to dict properly.  'status' not found.  adding status: error")
                 sig["status"] = "error"
 
     # Signals can be 1) file / data requests in which case "status" won't exist, but "stream" will, 2) ACKs, which are exactly opposite
@@ -441,7 +443,7 @@ def receive_control_signal(conn: socket.socket, timeout: float = DEFAULT_TIMEOUT
     return sig
 
 def send_control_signal(conn: socket.socket, signal: dict, is_ack: bool = True, raise_on_error: bool = True, timeout: float = DEFAULT_TIMEOUT) -> dict:
-    log.debug(f"Sending control signal: {signal}, " + "is ack so no response expected" if is_ack else "expecting response....")
+    log.debug("Sending control signal: %s, " + "is ack so no response expected" if is_ack else "expecting response....", signal)
     conn.settimeout(timeout)
     conn.sendall((json.dumps(signal) + "\n").encode("utf-8"))
     ack = {"status":"ok"}
@@ -451,7 +453,7 @@ def send_control_signal(conn: socket.socket, signal: dict, is_ack: bool = True, 
 
 def parse_request(req: dict) -> dict:
     """Basic validation for required fields."""
-    log.debug(f"Parsing request {req}")
+    log.debug("Parsing request %s", req)
     if not isinstance(req, dict):
         raise ValueError("Request must be a dict")
 
@@ -589,14 +591,14 @@ def handle_request(req: dict) -> dict:
                 step_idx += 1
                 chunk_data = q.get()
                 t0 = time.perf_counter()    # Non-debug timestep 0, Used to measure dataman write performance without considering queue waiting
-                log.debug(t0-t0_d, 0, "Elapsed time: %2.4f s - Time waited for queue to be loaded", t0-t0_d)
+                log.debug("Elapsed time: %2.4f s - Time waited for queue to be loaded", t0-t0_d)
                 if chunk_data is None:
                     break
 
                 meta, data = chunk_data
                 stream.write(varmeta, json.dumps(meta))
                 for v in var_list:
-                    log.debug(f"Writing variable: {v.name()} to stream, shape: {buf[v.name()].shape}, {v.shape()}, step: {step_idx}")
+                    log.debug("Writing variable: %s to stream, shape: %s, %s, step: %s", v.name(), buf[v.name()].shape, v.shape(), step_idx)
                     #buf[v.name()][:,:,0:meta["chunk_size"]] = data[v.name()][:,:,0:meta["chunk_size"]]
                     #stream.write(v, buf[v.name()])
                     stream.write(v,data[v.name()])
