@@ -431,7 +431,7 @@ def receive_control_signal(conn: socket.socket, timeout: float = DEFAULT_TIMEOUT
                 log.debug("Did not find status:ok in text string.  data: %s", data)
                 sig = {"status":"error","message":str(data)}
         else:
-            if "status" not in data:
+            if "status" not in str(data):
                 log.debug("data decoded to dict properly.  'status' not found.  adding status: error")
                 sig["status"] = "error"
 
