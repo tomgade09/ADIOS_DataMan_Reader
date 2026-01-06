@@ -179,10 +179,10 @@ class ADIOSDataManLog:
     def debug(self, msg, *args):
         if not self._debug:
             return
-        args = tuple(self.truncate_arg(arg) for arg in args)
+        args_c = tuple(self.truncate_arg(arg) for arg in args)
 
         self.print_header_maybe()
-        self.logger.debug(msg, *args, stacklevel=2)
+        self.logger.debug(msg, *args_c, stacklevel=2)
 
     def info(self, msg, *args):
         self.print_header_maybe()
