@@ -12,6 +12,7 @@ import socket
 import json
 import uuid
 import time
+import threading
 import traceback
 import numpy as np
 from numbers import Number
@@ -20,10 +21,11 @@ from typing import Union
 from Log import ADIOSDataManLog
 from dataman_server import receive_control_signal, send_control_signal, compute_checksum, VERSION as SERVER_VERSION, \
     STREAM_METADATA, map_adios_type_to_numpy
+from tests.test_dataman_reader import reader_thread
 
 CONTROL_PORT = int(os.environ.get("DATAMAN_CONTROL_PORT", 50001))
 DATAMAN_PORT = int(os.environ.get("DATAMAN_PORT", 50002))
-DATAMAN_TIMEOUT = "120.0"
+DATAMAN_TIMEOUT = "30.0"
 DEFAULT_TIMEOUT = 20.0
 DEFAULT_CKSUM = "none"
 STREAM_UUID = "client-" + uuid.uuid4().hex[:12]
@@ -32,9 +34,24 @@ DATAMAN_BUFSIZE = 128000000
 DEBUG = False
 PERF = True
 
-VERSION = "2.1"    # Need a way to check versions - since server functions are imported
+VERSION = "2.2"    # Need a way to check versions - since server functions are imported
 
 log = ADIOSDataManLog(time.time(), "ADIOS2 DataMan Client", DEBUG, PERF)
+
+
+#
+# ---------------- Thread-Executed Functions ----------------
+#
+def send_steps_complete_thread(s: socket.socket, reader_status: dict, t_update: float = 5.0):
+    num_done = -1
+    while not reader_status["done"]:
+        num_done = reader_status["step_done"]
+        time.sleep(t_update)
+        log.debug("Sending steps done %s", num_done)
+        send_control_signal(s, {"status":"ok", "step_done": num_done, "done": False}, True)
+
+    send_control_signal(s, {"status":"ok", "step_done": reader_status["done"], "done": True}, True)
+
 
 #
 # ---------------- Utility Functions ----------------
@@ -80,7 +97,7 @@ def inquire_var_with_timeout(io: adios2.IO, varname: str, timeout: float = 1.0) 
 
     return var
 
-def read_from_stream(io: adios2.IO, server_host: str, nfiles: int, varnames: list = None, timeout: float = DEFAULT_TIMEOUT) -> dict:
+def read_from_stream(s: socket.socket, io: adios2.IO, server_host: str, nfiles: int, varnames: list = None, timeout: float = DEFAULT_TIMEOUT) -> dict:
     log.debug("IO %s, server_host %s, varnames %s, timeout %s", io._name, server_host, varnames, timeout)
 
     io.set_engine("DataMan")
@@ -94,6 +111,11 @@ def read_from_stream(io: adios2.IO, server_host: str, nfiles: int, varnames: lis
     vars = []
     vars_shp = []
     step_idx = -1
+
+    reader_status = {"step_done": step_idx, "done": False}
+    reader_status_send_thread = threading.Thread(target=send_steps_complete_thread, args=(s, reader_status))
+    reader_status_send_thread.start()
+
     t_dm_sync = time.perf_counter()
     with adios2.Stream(io, io._name, "r") as stream:
         log.debug("Elapsed time: %2.4f s - Time spent waiting for writer", time.perf_counter()-t_dm_sync)
@@ -135,6 +157,10 @@ def read_from_stream(io: adios2.IO, server_host: str, nfiles: int, varnames: lis
                 nbytes += data[varname][:,:,chunk_frst:chunk_last].nbytes
 
             log.perf(t_tot, nbytes, "Read one 'step' of vars from DataMan stream, step: %d", step_idx)
+            reader_status["step_done"] = step_idx
+
+    reader_status["done"] = True
+    reader_status_send_thread.join()
 
     return data
 
@@ -163,7 +189,7 @@ def receive_all_files_all_vars(server_host: str, files: list, variables: list, s
         send_control_signal(conn, request, False)  # Waits for ACK, checks for success
 
         # ---- Receive Variables over Dataman ----
-        filedata = read_from_stream(io, server_host, len(files), variables)
+        filedata = read_from_stream(conn, io, server_host, len(files), variables)
 
         # We have to invert the normal order here - receive overall "ok" from server (verifies server is tracking transmission completed successfully)
         # Then we have to tell the server it's ok to move to next req / close conn - that's the meaning of "ok" here - not that the data is verified good
@@ -392,7 +418,7 @@ if __name__ == "__main__":
     try:
         #svr = '127.0.0.1'
         svr = '10.4.57.16'
-        #set_debug_messages(svr)
+        set_debug_messages(svr)
         #print(set_dataman_bufsize(svr, 256000000))
         files = get_filename_from_int_list("/datasets/circ_es_tf_rmp_turb_original_run/xgc.f3d.", list(range(2, 2002, 2)), ".bp")
         #tmp = request_files_data(svr, files,['e_den', 'i_den'], [0, 0], [32, 73908], DEFAULT_TIMEOUT, cast_to='float')

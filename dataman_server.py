@@ -20,11 +20,12 @@ import traceback
 from queue import Queue
 from pathlib import Path
 from typing import Union
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 
 from Log import ADIOSDataManLog
 
-VERSION = "2.1"
+VERSION = "2.2"
 
 #
 # ---------------- Configuration ----------------
@@ -36,7 +37,7 @@ MAX_WORKERS = int(os.environ.get("DATAMAN_MAX_WORKERS", 5))
 RECV_BUF = 16 * 1024
 REQUEST_TIMEOUT = 180  # seconds
 DATAMAN_BUFSIZE = 128000000
-DATAMAN_TIMEOUT = "120.0"
+DATAMAN_TIMEOUT = "30.0"
 DEFAULT_TIMEOUT = 20.0      # for sockets and semaphore
 BASE_FOLDER = "/datasets/"  # name of base folder mounted to docker container
 STREAM_METADATA = ["base_folder","dataman_port","dataman_bufsize","dataman_timeout","server_version","shutdown_server","is_debug"]
@@ -236,56 +237,6 @@ def read_from_file(io: adios2.IO, fname: str, varnames: list, cast_to: str = Non
     else:
         return data_list
 
-def load_data_thread(n_ts_in_buf: int, chunks: int, vars: dict, q: Queue, meta: dict, varnames: list, files: list, start: list, count: list, cast_to: str):
-    try:
-        io = AD.declare_io("reader")
-        for ch_id in range(chunks):
-            if DEBUG:
-                t0 = time.perf_counter()
-
-            log.debug("Reading chunk %s of %s, n_ts_in_buf: %s, vars: %s, start: %s, count: %s, cast_to: %s", ch_id, chunks, n_ts_in_buf, varnames, start, count, cast_to)
-            chunk_meta = meta.copy()
-            vardata = {}                                                                                  # TODO: consider 2-dict ring buffer
-            nbytes = 0
-            for varname in varnames:
-                shp = fix_shape(vars[varname]["Shape"])
-                np_type = map_adios_type_to_numpy(cast_to)
-                vardata[varname] = np.zeros(shape=shp + [n_ts_in_buf,], dtype=np_type)
-                nbytes += vardata[varname].nbytes
-
-            ch_frst = ch_id*n_ts_in_buf
-            ch_last = (ch_id+1)*n_ts_in_buf if (ch_id+1)*n_ts_in_buf < len(files) else len(files)
-            files_chunk = files[ch_frst:ch_last]
-            chunk_meta["chunk_id"] = ch_id
-            chunk_meta["chunk_frst"] = ch_frst
-            chunk_meta["chunk_last"] = ch_last
-            chunk_meta["chunk_size"] = ch_last - ch_frst
-
-            t1 = time.perf_counter()
-            view = {}
-            for i_f, file in enumerate(files_chunk):
-                for varname in varnames:
-                    view[varname] = vardata[varname][:, :, i_f]
-                read_from_file(io, file, varnames, cast_to, start, count, view)
-            t2 = time.perf_counter()
-            log.perf(t2-t1, nbytes, "Read data from timesteps' variables from disk into memory, chunk number: %d", ch_id)
-
-            # for varname in varnames:
-                # chunk_meta["checksum"][varname] = compute_checksum(vardata[varname], checksum_method)   # TODO: Need to test, turn on later, one checksum per var
-            #t3 = time.perf_counter()
-            #log.perf(t3-t2, nbytes, "Computed checksum of variable data arrays, chunk number: %d", ch_id)
-
-            q.put((chunk_meta, vardata))
-            if DEBUG:
-                t4 = time.perf_counter()
-                log.perf(t4-t0, nbytes, "Total time of chunk processing (includes blocking due to full queue, size 2) - allocate zeros array, form meta, read data from disk, put to queue")
-    except Exception as e:
-        q.put(("__ERROR__", str(e)))
-    finally:  # Sentinel to signal end of stream
-        q.put(None)
-        try: AD.remove_io("reader")
-        except: pass
-
 
 # ---- Other Utilities ----
 def get_ts_count_fits_in_buffer(files: list, variables: str, count: list = None, cast_to: str = "") -> (int, int):
@@ -396,6 +347,97 @@ def map_adios_type_to_numpy(adios_type: str):
 
     return np_type
 
+#
+# ---------------- Threads ----------------
+#
+def load_data_thread(n_ts_in_buf: int, chunks: int, vars: dict, q: Queue, meta: dict, varnames: list, files: list, start: list, count: list, cast_to: str):
+    try:
+        io = AD.declare_io("reader")
+        for ch_id in range(chunks):
+            if DEBUG:
+                t0 = time.perf_counter()
+
+            log.debug("Reading chunk %s of %s, n_ts_in_buf: %s, vars: %s, start: %s, count: %s, cast_to: %s", ch_id, chunks, n_ts_in_buf, varnames, start, count, cast_to)
+            chunk_meta = meta.copy()
+            vardata = {}                                                                                  # TODO: consider 2-dict ring buffer
+            nbytes = 0
+            for varname in varnames:
+                shp = fix_shape(vars[varname]["Shape"])
+                np_type = map_adios_type_to_numpy(cast_to)
+                vardata[varname] = np.zeros(shape=shp + [n_ts_in_buf,], dtype=np_type)
+                nbytes += vardata[varname].nbytes
+
+            ch_frst = ch_id*n_ts_in_buf
+            ch_last = (ch_id+1)*n_ts_in_buf if (ch_id+1)*n_ts_in_buf < len(files) else len(files)
+            files_chunk = files[ch_frst:ch_last]
+            chunk_meta["chunk_id"] = ch_id
+            chunk_meta["chunk_frst"] = ch_frst
+            chunk_meta["chunk_last"] = ch_last
+            chunk_meta["chunk_size"] = ch_last - ch_frst
+
+            t1 = time.perf_counter()
+            view = {}
+            for i_f, file in enumerate(files_chunk):
+                for varname in varnames:
+                    view[varname] = vardata[varname][:, :, i_f]
+                read_from_file(io, file, varnames, cast_to, start, count, view)
+            t2 = time.perf_counter()
+            log.perf(t2-t1, nbytes, "Read data from timesteps' variables from disk into memory, chunk number: %d", ch_id)
+
+            # for varname in varnames:
+                # chunk_meta["checksum"][varname] = compute_checksum(vardata[varname], checksum_method)   # TODO: Need to test, turn on later, one checksum per var
+            #t3 = time.perf_counter()
+            #log.perf(t3-t2, nbytes, "Computed checksum of variable data arrays, chunk number: %d", ch_id)
+
+            q.put((chunk_meta, vardata))
+            if DEBUG:
+                t4 = time.perf_counter()
+                log.perf(t4-t0, nbytes, "Total time of chunk processing (includes blocking due to full queue, size 2) - allocate zeros array, form meta, read data from disk, put to queue")
+    except Exception as e:
+        q.put(("__ERROR__", str(e)))
+    finally:  # Sentinel to signal end of stream
+        q.put(None)
+        try: AD.remove_io("reader")
+        except: pass
+
+def deallocate_buffer_thread(s: socket.socket, buf_lock: threading.Lock, buf: deque, tot_steps: int, timeout: float = float(DATAMAN_TIMEOUT)):
+    try:
+        t0 = time.time()
+        step_done = -1
+        last_freed = -1
+        done = False
+        t1 = t0     # time since last signal
+        while step_done < tot_steps-1 and not done:
+            if time.time()-t1 > timeout:
+                log.warning("Timeout exceeded - new dealloc signal not received in %s s", timeout)
+                break
+            try:
+                sig = receive_control_signal(s, DEFAULT_TIMEOUT, True)
+                step_done = sig.get("step_done", -1)
+                t1 = time.time()
+            except: pass
+
+            while last_freed < step_done:
+                if buf:
+                    with buf_lock:
+                        arr = buf.popleft()
+                    del arr
+                last_freed += 1
+                log.debug("Popped buffer array, step index %d, step_done %d, num steps %d, buffer size %d", last_freed, step_done, tot_steps, len(buf))
+
+            done = sig.get("done", False)
+
+        t1 = time.time()  # timeout here from start of while loop - we'll wait up to DATAMAN_TIMEOUT for the last signal indicating "done"
+        while not done:   # Worst case here if there's a mismatch: arrays aren't deallocated until dataman write is done / returns
+            if time.time()-t1 > timeout:
+                log.warning("Dealloc completed, but done signal not received.  Timeout exceeded - done not received in %s s", timeout)
+                break
+            sig = receive_control_signal(s, DEFAULT_TIMEOUT, False)
+            done = sig.get("done", False)
+
+    except Exception as e:
+        log.exception(str(e))
+
 
 #
 # ---------------- Request Handling Utilities ----------------
@@ -419,7 +461,8 @@ def receive_control_signal(conn: socket.socket, timeout: float = DEFAULT_TIMEOUT
         sig = json.loads(s)
 
         log.debug("Received and decoded signal: %s", sig)
-    except:
+    except Exception as e:
+        log.debug("Exception while decoding signal: %s", str(e))
         # Only attempt to fix the signal if decode fails
         if not isinstance(sig, dict):
             log.debug("Signal did not decode to dict properly.  Trying to find status: ok")
@@ -431,8 +474,8 @@ def receive_control_signal(conn: socket.socket, timeout: float = DEFAULT_TIMEOUT
                 log.debug("Did not find status:ok in text string.  data: %s", data)
                 sig = {"status":"error","message":str(data)}
         else:
-            if "status" not in str(data):
-                log.debug("data decoded to dict properly.  'status' not found.  adding status: error")
+            if "status" not in str(sig):
+                log.debug("data decoded to dict properly.  'status' not found.  adding status: error.  sig: %s", sig)
                 sig["status"] = "error"
 
     # Signals can be 1) file / data requests in which case "status" won't exist, but "stream" will, 2) ACKs, which are exactly opposite
@@ -536,7 +579,7 @@ def parse_request(req: dict) -> dict:
 
     return req
 
-def handle_request(req: dict) -> dict:
+def handle_request(req: dict, s: socket.socket) -> dict:
     """Process a full request with one file/timestep, potentially many variables.  Assumes request is valid - this is the caller's responsibility"""
     try:
         io = AD.declare_io(req["stream"])
@@ -586,6 +629,12 @@ def handle_request(req: dict) -> dict:
         step_idx = -1
         nbytes = 0
         t_dm_sync = time.perf_counter()
+        dm_buf = deque()  # holder for np arrays created by the reader thread to ensure python GC doesn't deallocate before DM reader has chance to read
+        buf_lock = threading.Lock()
+
+        dm_buf_dealloc_thread = threading.Thread(target=deallocate_buffer_thread, args=(s, buf_lock, dm_buf, steps))
+        dm_buf_dealloc_thread.start()
+
         with adios2.Stream(io, io._name, "w") as stream:
             log.debug("Elapsed time: %2.4f s - Time spent waiting for reader", time.perf_counter()-t_dm_sync)
             for _ in stream.steps(steps):
@@ -598,6 +647,9 @@ def handle_request(req: dict) -> dict:
                     break
 
                 meta, data = chunk_data
+                with buf_lock:
+                    dm_buf.append(data)
+
                 stream.write(varmeta, json.dumps(meta))
                 for v in var_list:
                     log.debug("Writing variable: %s to stream, shape: %s, %s, step: %s", v.name(), buf[v.name()].shape, v.shape(), step_idx)
@@ -614,6 +666,7 @@ def handle_request(req: dict) -> dict:
             raise RuntimeError("Writer appears not to have consumed all data - sentinel 'None' not reached")
 
         file_load_thread.join()
+        dm_buf_dealloc_thread.join()  # Unfortunately, will block until dataman timeout if there are any sync issues with client
 
         AD.remove_io(io._name)
 
@@ -687,7 +740,7 @@ def handle_control_connection(conn: socket.socket) -> None:
             REQUEST_TIMEOUT = int(len(req["files"])*180/500)  # Need to adjust timeout - larger requests take longer - estimate ~180 sec / 500 files
 
             # ---- Step 3: Handle Request - Read variables from a specified file ----
-            future = executor.submit(handle_request, req)
+            future = executor.submit(handle_request, req, conn)
             try:
                 result = future.result(timeout=REQUEST_TIMEOUT)
                 ack = send_control_signal(conn, result, True)  # Wait for ack back so we know when to move to next request

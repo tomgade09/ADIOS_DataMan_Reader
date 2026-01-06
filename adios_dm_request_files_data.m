@@ -18,7 +18,7 @@ function [data, meta] = adios_dm_request_files_data(server_host, files, variable
     end
 
     if (isstring(files) && numel(files) > 1) || (isstring(variables) && numel(variables) > 1)
-        error("dataman_client_request_files_data: String arrays not supported")
+        error("dataman_client_request_files_data: String arrays not supported");
     end
     if isstring(files) || ischar(files)
         files = split(files, ',');   % has side effect of putting non comma-delimited strings into a 1x1 cell array
@@ -35,7 +35,7 @@ function [data, meta] = adios_dm_request_files_data(server_host, files, variable
         [git_status, git_cmdout] = system('git pull origin master');
         cd(wd);
     end
-
+    
     if ~any(strcmpi(string(py.sys.path), full_path))
         py.sys.path().append(full_path);
     end
@@ -53,7 +53,7 @@ function [data, meta] = adios_dm_request_files_data(server_host, files, variable
     % convert to py.list
     files_py = py.list(files);
     variables_py = py.list(variables);
-    if nargin>=4 && ~isempty(starts)
+    if nargin>=4 && ~isempty(starts) && starts ~= py.None
         starts_py = py.list(int32(starts));
         if isempty(starts_py)  % stupid workaround since isempty("") == False for some reason
             starts_py = py.None;
@@ -61,7 +61,7 @@ function [data, meta] = adios_dm_request_files_data(server_host, files, variable
     else
         starts_py = py.None;
     end
-    if nargin>=5 && ~isempty(counts)
+    if nargin>=5 && ~isempty(counts) && counts ~= py.None
         counts_py = py.list(int32(counts));
         if isempty(counts_py)
             counts_py = py.None;
