@@ -1,16 +1,17 @@
-function [data, meta] = dataman_client_request_files_data(server_host, files, variables, starts, counts, cast_to, timeout, checksum_method)
+function [data, meta] = adios_dm_request_files_data(server_host, files, variables, starts, counts, cast_to, timeout, checksum_method)
     % dataman_client_request_files_data: request multiple variables and files / timesteps from DataMan server
     if nargin < 6
         cast_to = '';
     end
     if nargin < 7
-        timeout = 30;
+        timeout = 20;
     end
     if nargin < 8
         checksum_method = 'none';
     end
-    debug = true;
-    git_pull = true;
+    debug = false;
+    git_pull = false;
+    capture_diary = false;
 
     if (strcmpi(server_host, '0.0.0.0') || isempty(py.list(server_host)))
         server_host = '10.4.57.16';
@@ -27,7 +28,7 @@ function [data, meta] = dataman_client_request_files_data(server_host, files, va
     end
 
     % ensure Python path includes dataman_client.py, git pull
-    full_path = fileparts(which('dataman_client_request_files_data.m'));  % python file must be in same directory
+    full_path = fileparts(which('adios_dm_request_files_data.m'));  % python file must be in same directory
     if (git_pull)
         wd = pwd();
         cd(full_path);
@@ -35,14 +36,18 @@ function [data, meta] = dataman_client_request_files_data(server_host, files, va
         cd(wd);
     end
 
-    py.sys.path().append(full_path);
-    dt = string(datetime('now','TimeZone','local','Format','yyMMdd.HHmmss'));
-    diary(string(full_path) + "/log/request" + dt + ".log");              % log to file
+    if ~any(strcmpi(string(py.sys.path), full_path))
+        py.sys.path().append(full_path);
+    end
+    if (capture_diary)
+        dt = string(datetime('now','TimeZone','local','Format','yyMMdd.HHmmss'));
+        diary(string(full_path) + "/log/request" + dt + ".log");              % log to file
+    end
 
     dm_mod = py.importlib.import_module('dataman_client');
     if debug
         py.importlib.reload(dm_mod);
-        py.dataman_client.debug_message_switch(server_host, true);
+        py.dataman_client.set_debug_messages(server_host, true);
     end
 
     % convert to py.list
@@ -83,7 +88,9 @@ function [data, meta] = dataman_client_request_files_data(server_host, files, va
 
     % TODO: check metas to make sure transfer happened ok
 
-    diary off
+    if (capture_diary)
+        diary off
+    end
 end
 
 function arr_m = cast_numpy_to_matlab(arr_n)
