@@ -4,7 +4,7 @@ function adios_dm_set_debug(server_host, debug, timeout)
     if (nargin < 3)
         timeout = '';
     end
-
+    
     git_pull = false;
 
     full_path = fileparts(which('adios_dm_set_debug.m'));  % python file must be in same directory
@@ -25,7 +25,7 @@ function adios_dm_set_debug(server_host, debug, timeout)
     else
         ret = py.dataman_client.set_debug_messages(server_host, py.bool(debug), py.float(timeout));
     end
-    if (bool(ret) ~= debug)
+    if (logical(ret) ~= debug)
         error("adios_dm_set_debug: debug flag not set correctly");
     end
 end

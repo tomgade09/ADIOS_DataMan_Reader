@@ -25,7 +25,7 @@ function adios_dm_set_dataman_bufsize(server_host, bufsize, timeout)
     else
         ret = py.dataman_client.set_dataman_bufsize(server_host, py.int(bufsize), py.float(timeout));
     end
-    if (int(ret) ~= bufsize)
+    if (int32(ret) ~= bufsize)
         error("adios_dm_set_dataman_bufsize: bufsize not set correctly");
     end
 end
