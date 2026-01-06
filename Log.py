@@ -40,7 +40,7 @@ class ADIOSDataManLog:
         self.logger.propagate = False
         self.logger.handlers.clear()     # Expectation is that this logger fully owns its handlers
 
-        self.logger.setLevel(logging.DEBUG if self._debug else logging.PERF)
+        self.logger.setLevel(logging.DEBUG if self._debug else logging.PERF if self._perf else logging.INFO)
 
         handler = logging.StreamHandler(sys.stdout)
         handler.setFormatter(self._formatter())
