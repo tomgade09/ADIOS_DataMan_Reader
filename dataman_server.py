@@ -15,17 +15,17 @@ import uuid
 import numpy as np
 import zlib
 import time
+import struct
 import hashlib
 import traceback
 from queue import Queue
 from pathlib import Path
 from typing import Union
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 
 from Log import ADIOSDataManLog
 
-VERSION = "2.2"
+VERSION = "2.3"
 
 #
 # ---------------- Configuration ----------------
@@ -34,8 +34,9 @@ CONTROL_HOST = "0.0.0.0"
 CONTROL_PORT = int(os.environ.get("DATAMAN_CONTROL_PORT", 50001))
 DATAMAN_PORT = int(os.environ.get("DATAMAN_PORT", 50002))
 MAX_WORKERS = int(os.environ.get("DATAMAN_MAX_WORKERS", 5))
+MAX_MSG_LEN = int(os.environ.get("DATAMAN_MAX_MSG_LEN", 10_000_000))
 RECV_BUF = 16 * 1024
-REQUEST_TIMEOUT = 180  # seconds
+REQUEST_TIMEOUT = 180.0  # seconds
 DATAMAN_BUFSIZE = 128000000
 DATAMAN_TIMEOUT = "30.0"
 DEFAULT_TIMEOUT = 20.0      # for sockets and semaphore
@@ -58,6 +59,8 @@ executor = ThreadPoolExecutor(max_workers=MAX_WORKERS)
 # Open files - each open file has associated with it: an ADIOS2 IO and Engine,
 open_files_lock = threading.Lock()
 open_files = {}  # path -> (fh, io)
+
+sock_lock = threading.Lock()   # Lock for socket operations - send/recv - since we use same socket in multiple threads
 
 
 #
@@ -206,8 +209,13 @@ def read_from_file(io: adios2.IO, fname: str, varnames: list, cast_to: str = Non
 
     # ---- Step 2: Read data, check shapes ----
     data_list = []
-    with adios2.Stream(io, fname, "r") as stream:
+    with adios2.Stream(fname, "r") as stream:
         for s in stream.steps():
+            if buf is not None:
+                log.debug("Reading into buffer step: %s, file: %s", stream.current_step(), fname)
+            else:
+                log.debug("Reading step: %s, file: %s", stream.current_step(), fname)
+
             for varname in varnames:
                 var = stream.inquire_variable(varname)
                 shp = var.shape()
@@ -221,12 +229,17 @@ def read_from_file(io: adios2.IO, fname: str, varnames: list, cast_to: str = Non
                 # cast_to evaluates to same for each step, some duplication here, but need the file open and step started, and it's cheap enough
                 cast_to = map_adios_type_to_numpy(cast_to if cast_to is not None else var.type())
                 if buf is not None:
-                    log.debug("Reading into buffer start: %s, count: %s, var: %s from file: %s step: %s", st, ct, varname, fname, stream.current_step())
-                    #stream.read_in_buffer(var, buf, start=st, count=ct)
+                    t1 = time.perf_counter()
                     buf[varname][:,:] = stream.read(var, start=st, count=ct)
+                    t2 = time.perf_counter()
+                    nbytes = buf[varname].nbytes
                 else:
-                    log.debug("Reading start: %s, count: %s, var: %s from file: %s step: %s", st, ct, varname, fname, stream.current_step())
+                    t1 = time.perf_counter()
                     data_list.append(stream.read(var, start=st, count=ct))
+                    t2 = time.perf_counter()
+                    nbytes = data_list[-1].nbytes
+
+                log.debug("Elapsed time: %2.4f s, Gbps: %3.3f - Read var %s data from disk", t2-t1, (8.0*nbytes)/(t2-t1)/1e9, varname)  # Also serves as confirmation that the read completed
 
     if buf is not None:  # No postprocessing needed
         return buf
@@ -242,11 +255,11 @@ def read_from_file(io: adios2.IO, fname: str, varnames: list, cast_to: str = Non
 def get_ts_count_fits_in_buffer(files: list, variables: str, count: list = None, cast_to: str = "") -> (int, int):
     # This function makes assumptions in line with the required usage of this server (guards check for this):
     # 1) all files in 'files' have the same variables (i.e. they are timestep files of the same type - f3d, 3d, 2d, fsourcediag, etc)
-    vars = get_available_variables(files[0])
+    avail_vars = get_available_variables(files[0])
 
     totmemsize = 0            # One timestep's total memory footprint for all requested vars with requested count, or all elems if count == []
     for vstr in variables:
-        var = vars[vstr]
+        var = avail_vars[vstr]
 
         if count is None or count == []:
             varcount = var["Shape"]
@@ -272,7 +285,7 @@ def get_ts_count_fits_in_buffer(files: list, variables: str, count: list = None,
 
     log.debug("Number of ts in buf: %s, tot ts: %s, steps: %s, buf size: %s", ts_in_buf, len(files), steps, buf)
 
-    return ts_in_buf, steps, vars
+    return ts_in_buf, steps, avail_vars
 
 def get_available_variables(file: str) -> adios2.Variable:
     # Want temp reader since we use begin step
@@ -400,100 +413,62 @@ def load_data_thread(n_ts_in_buf: int, chunks: int, vars: dict, q: Queue, meta: 
         try: AD.remove_io("reader")
         except: pass
 
-def deallocate_buffer_thread(s: socket.socket, buf_lock: threading.Lock, buf: deque, tot_steps: int, timeout: float = float(DATAMAN_TIMEOUT)):
-    try:
-        t0 = time.time()
-        step_done = -1
-        last_freed = -1
-        done = False
-        t1 = t0     # time since last signal
-        while step_done < tot_steps-1 and not done:
-            if time.time()-t1 > timeout:
-                log.warning("Timeout exceeded - new dealloc signal not received in %s s", timeout)
-                break
-            try:
-                sig = receive_control_signal(s, DEFAULT_TIMEOUT, True)
-                step_done = sig.get("step_done", -1)
-                t1 = time.time()
-            except: pass
-
-            while last_freed < step_done:
-                if buf:
-                    with buf_lock:
-                        arr = buf.popleft()
-                    del arr
-                last_freed += 1
-                log.debug("Popped buffer array, step index %d, step_done %d, num steps %d, buffer size %d", last_freed, step_done, tot_steps, len(buf))
-
-            done = sig.get("done", False)
-
-        t1 = time.time()  # timeout here from start of while loop - we'll wait up to DATAMAN_TIMEOUT for the last signal indicating "done"
-        while not done:   # Worst case here if there's a mismatch: arrays aren't deallocated until dataman write is done / returns
-            if time.time()-t1 > timeout:
-                log.warning("Dealloc completed, but done signal not received.  Timeout exceeded - done not received in %s s", timeout)
-                break
-            sig = receive_control_signal(s, DEFAULT_TIMEOUT, False)
-            done = sig.get("done", False)
-
-    except Exception as e:
-        log.exception(str(e))
-
 
 #
 # ---------------- Request Handling Utilities ----------------
 #
-def receive_control_signal(conn: socket.socket, timeout: float = DEFAULT_TIMEOUT, raise_on_error: bool = True) -> dict:
-    data = b""
-    conn.settimeout(timeout)
-    while True:
-        chunk = conn.recv(RECV_BUF)
-        if not chunk:
-            break
-        data += chunk
-        if b"\n" in data:
-            break
 
-    sig = {}  # defined in case the try block throws
+# Control Signal and Socket Utils
+def recv_bytes(conn: socket.socket, nbytes: int) -> bytes:
+    buf = b""
+    while len(buf) < nbytes:
+        chunk = conn.recv(nbytes - len(buf))
+        if chunk == b"":
+            raise ConnectionError("Peer closed connection")
+        buf += chunk
+    return buf
+
+def receive_control_signal(sock_lock: threading.Lock, conn: socket.socket, raise_on_bad_status: bool = False, timeout: float = DEFAULT_TIMEOUT) -> dict:
+    with sock_lock:
+        conn.settimeout(timeout)
+        try:
+            raw_len = recv_bytes(conn, 4)  # first 4 bytes of a request indicate number of bytes of signal
+        except socket.timeout:
+            raise TimeoutError("Timed out waiting for control signal header (i.e. the length of the signal that follows)")
+
+        msg_len = struct.unpack("!I", raw_len)[0]
+        log.debug("Receiving message, length: %s", msg_len)
+
+        if msg_len <= 0 or msg_len > MAX_MSG_LEN:
+            raise ValueError(f"Invalid control signal length: {msg_len}")
+
+        try:
+            payload = recv_bytes(conn, msg_len)
+        except socket.timeout:
+            raise TimeoutError("Timed out waiting for control signal after receiving header")
+
     try:
-        s = data.decode("utf-8").strip()
-        if not s:
-            raise ValueError("Empty control signal")
-        sig = json.loads(s)
-
-        log.debug("Received and decoded signal: %s", sig)
+        sig = json.loads(payload.decode("utf-8"))
     except Exception as e:
-        log.debug("Exception while decoding signal: %s", str(e))
-        # Only attempt to fix the signal if decode fails
-        if not isinstance(sig, dict):
-            log.debug("Signal did not decode to dict properly.  Trying to find status: ok")
-            # if something happened to the signal, still try to find "status":"ok" in the str(data)
-            if str(data).find('"status":"ok"') > 1 or str(data).find('\\"status\\":\\"ok\\"'):
-                log.debug("Found status: ok, despite failure to decode to dict. data: %s", data)
-                sig = {"status":"ok","message":data}
-            else:
-                log.debug("Did not find status:ok in text string.  data: %s", data)
-                sig = {"status":"error","message":str(data)}
-        else:
-            if "status" not in str(sig):
-                log.debug("data decoded to dict properly.  'status' not found.  adding status: error.  sig: %s", sig)
-                sig["status"] = "error"
+        raise ValueError(f"Invalid JSON control signal: {payload}") from e
+    log.debug("Signal received, sig: ", sig)
 
-    # Signals can be 1) file / data requests in which case "status" won't exist, but "stream" will, 2) ACKs, which are exactly opposite
-    # So this raise covers ACKs that aren't "status":"ok"
-    if raise_on_error and sig.get("status") != "ok" and sig.get("stream") is None:
-        raise RuntimeError(f"Server indicated error or 'status' was not found in signal, raw signal: {data}, cleaned signal: {sig}")
+    if raise_on_bad_status and sig.get("status", "error") != "ok":
+        raise ValueError(f"Control signal status is not 'ok': {sig.get('status', 'error')}")
 
     return sig
 
-def send_control_signal(conn: socket.socket, signal: dict, is_ack: bool = True, raise_on_error: bool = True, timeout: float = DEFAULT_TIMEOUT) -> dict:
-    log.debug("Sending control signal: %s, " + "is ack so no response expected" if is_ack else "expecting response....", signal)
-    conn.settimeout(timeout)
-    conn.sendall((json.dumps(signal) + "\n").encode("utf-8"))
-    ack = {"status":"ok"}
-    if not is_ack:   # If it's not an ack, need to wait for the ack
-        ack = receive_control_signal(conn, timeout, raise_on_error)   # receive_control_signal checks ack automatically
-    return ack
+def send_control_signal(sock_lock: threading.Lock, conn: socket.socket, signal: dict, timeout: float = DEFAULT_TIMEOUT) -> dict:
+    log.debug("Sending control signal: %s", signal)
+    sig = json.dumps(signal).encode("utf-8")
 
+    with sock_lock:
+        conn.settimeout(timeout)
+        header = struct.pack("!I", len(sig))
+        conn.sendall(header + sig)
+
+
+# Request handlers - parse request, setup disk reads, get metadata
 def parse_request(req: dict) -> dict:
     """Basic validation for required fields."""
     log.debug("Parsing request %s", req)
@@ -605,35 +580,34 @@ def handle_request(req: dict, s: socket.socket) -> dict:
                 "chunk_last": 0,
                 "chunk_len": 0 }
 
-        n_ts_in_buf, steps, vars = get_ts_count_fits_in_buffer(files, variables, count, cast_to)
+        n_ts_in_buf, steps, avail_vars = get_ts_count_fits_in_buffer(files, variables, count, cast_to)
 
         # Start separate thread whose job it is to load data to the queue - dataman starts transfer after loaded
         q = Queue(maxsize=2)
-        file_load_thread = threading.Thread(target=load_data_thread,args=(n_ts_in_buf, steps, vars, q, meta, variables,
-                                                                          files, start, count, cast_to))
+        file_load_thread = threading.Thread(target=load_data_thread,args=(n_ts_in_buf, steps, avail_vars, q, meta.copy(),
+                                                                          variables, files, start, count, cast_to))
         file_load_thread.start()
 
         varmeta = io.define_variable("meta", json.dumps(meta))
         var_list = []
         buf = {}
         for varname in variables:
-            shp = vars[varname]["Shape"] + [n_ts_in_buf,]
+            shp = fix_shape(avail_vars[varname]["Shape"]) + [n_ts_in_buf,]
+            np_type = map_adios_type_to_numpy(cast_to)
             # I really don't like doing this... but in order for data to be written without deadlock/invalid access
             # a properly sized array needs to be specified in advance - specify an empty array of the right type
-            np_type = map_adios_type_to_numpy(cast_to)
             buf[varname] = np.empty(shp, dtype=np_type)
             var_list.append(io.define_variable(varname, buf[varname], buf[varname].shape, [0]*len(shp), buf[varname].shape, True))
-            # Note: client expects that the shape of the array stays constant - client only inquire_variable()'s once per variable
+
+        #for varname in variables:
+        #    shp = fix_shape(avail_vars[varname]["Shape"]) + [n_ts_in_buf,]
+        #    np_type = map_adios_type_to_numpy(cast_to)
+        #    var_list.append(io.define_variable(varname, np.empty(shp, dtype=np_type), shp, [0]*len(shp), shp, True))
 
         log.info(f"Writing meta and data: {variables}")
         step_idx = -1
         nbytes = 0
         t_dm_sync = time.perf_counter()
-        dm_buf = deque()  # holder for np arrays created by the reader thread to ensure python GC doesn't deallocate before DM reader has chance to read
-        buf_lock = threading.Lock()
-
-        dm_buf_dealloc_thread = threading.Thread(target=deallocate_buffer_thread, args=(s, buf_lock, dm_buf, steps))
-        dm_buf_dealloc_thread.start()
 
         with adios2.Stream(io, io._name, "w") as stream:
             log.debug("Elapsed time: %2.4f s - Time spent waiting for reader", time.perf_counter()-t_dm_sync)
@@ -643,18 +617,14 @@ def handle_request(req: dict, s: socket.socket) -> dict:
                 chunk_data = q.get()
                 t0 = time.perf_counter()    # Non-debug timestep 0, Used to measure dataman write performance without considering queue waiting
                 log.debug("Elapsed time: %2.4f s - Time waited for queue to be loaded", t0-t0_d)
+
                 if chunk_data is None:
                     break
-
                 meta, data = chunk_data
-                with buf_lock:
-                    dm_buf.append(data)
 
-                stream.write(varmeta, json.dumps(meta))
+                stream.write(varmeta, json.dumps(meta.copy()))
                 for v in var_list:
-                    log.debug("Writing variable: %s to stream, shape: %s, %s, step: %s", v.name(), buf[v.name()].shape, v.shape(), step_idx)
-                    #buf[v.name()][:,:,0:meta["chunk_size"]] = data[v.name()][:,:,0:meta["chunk_size"]]
-                    #stream.write(v, buf[v.name()])
+                    log.debug("Writing variable: %s to stream, shape: %s, step: %s", v.name(), v.shape(), step_idx)
                     stream.write(v,data[v.name()])
                     nbytes += data[v.name()].nbytes
 
@@ -666,7 +636,6 @@ def handle_request(req: dict, s: socket.socket) -> dict:
             raise RuntimeError("Writer appears not to have consumed all data - sentinel 'None' not reached")
 
         file_load_thread.join()
-        dm_buf_dealloc_thread.join()  # Unfortunately, will block until dataman timeout if there are any sync issues with client
 
         AD.remove_io(io._name)
 
@@ -676,7 +645,6 @@ def handle_request(req: dict, s: socket.socket) -> dict:
             AD.remove_io(io._name)
         except:
             pass
-        #raise append_text_to_exception("handle_request : ",e)
         return {"status":"error", "message":f"{type(e).__name__}(handle_request : {e})"}
 
 
@@ -698,59 +666,63 @@ def handle_control_connection(conn: socket.socket) -> None:
 
 
         # ---- Step 2: Receive Request, Validate, and Ack ----
-        req = receive_control_signal(conn)
+        req = receive_control_signal(sock_lock, conn)
         req = parse_request(req)
         # ---- Step 2a: Handle special cases (e.g. request folder, port, etc) ----
         # Check special cases first - file metadata and stream metadata
         if req["variables"][0].lower() == "file_metadata":
             msg = get_available_variables(req["files"][0])   # Each file_metadata request is required to be sent separately, more files will just be silently ignored
-            send_control_signal(conn, {"status": "ok", "message": msg})
+            send_control_signal(sock_lock, conn, {"status": "ok", "message": msg})
         elif req["variables"][0].lower() == "base_folder":
-            send_control_signal(conn, {"status": "ok", "message": BASE_FOLDER})
+            send_control_signal(sock_lock, conn, {"status": "ok", "message": BASE_FOLDER})
         elif req["variables"][0].lower() == "dataman_port":
-            send_control_signal(conn, {"status": "ok", "message": str(DATAMAN_PORT)})
+            send_control_signal(sock_lock, conn, {"status": "ok", "message": str(DATAMAN_PORT)})
         elif req["variables"][0].lower() == "dataman_bufsize":
             if "bufsize" in req and isinstance(req["bufsize"], int):        # if this key is in dict, caller wants to set new bufsize, otherwise return existing
                 global DATAMAN_BUFSIZE
                 DATAMAN_BUFSIZE = req["bufsize"]
             elif "bufsize" in req and not isinstance(req["bufsize"], int):  # caller wants to change bufsize, but didn't specify right type
-                send_control_signal(conn, {"status": "error", "message": f"bufsize is not int, buffer size not changed from {DATAMAN_BUFSIZE}"})
-            send_control_signal(conn, {"status": "ok", "message": DATAMAN_BUFSIZE})
+                send_control_signal(sock_lock, conn, {"status": "error", "message": f"bufsize is not int, buffer size not changed from {DATAMAN_BUFSIZE}"})
+            send_control_signal(sock_lock, conn, {"status": "ok", "message": DATAMAN_BUFSIZE})
         elif req["variables"][0].lower() == "dataman_timeout":
-            send_control_signal(conn, {"status": "ok", "message": DATAMAN_TIMEOUT})
+            send_control_signal(sock_lock, conn, {"status": "ok", "message": DATAMAN_TIMEOUT})
         elif req["variables"][0].lower() == "server_version":
-            send_control_signal(conn, {"status": "ok", "message": VERSION})
+            send_control_signal(sock_lock, conn, {"status": "ok", "message": VERSION})
         elif req["variables"][0].lower() == "is_debug":
             if "debug" in req:
                 global DEBUG
                 DEBUG = req["debug"]      # This isn't checked for in "parse_request", but will throw here if not present
                 log.set_debug(DEBUG)
-            send_control_signal(conn, {"status": "ok", "message": DEBUG})
+            send_control_signal(sock_lock, conn, {"status": "ok", "message": DEBUG})
         elif req["variables"][0].lower() == "shutdown_server":
-            send_control_signal(conn, {"status":"ok", "message":"server shutting down"})
+            send_control_signal(sock_lock, conn, {"status":"ok", "message":"server shutting down"})
             global SERVER_RUNNING     # Kill switch just in case
             SERVER_RUNNING = False
         else:
             for f in req["files"]:
                 if not Path(f).exists():
-                    send_control_signal(conn, {"status": "error", "message": "file not found"})
+                    send_control_signal(sock_lock, conn, {"status": "error", "message": "file not found"})
                     raise ValueError(f"File not found, {f}")
-            send_control_signal(conn, {"status":"ok","message":"Request validated.  Serving."})
+            send_control_signal(sock_lock, conn, {"status":"ok","message":"Request validated.  Serving."})
             global REQUEST_TIMEOUT
-            REQUEST_TIMEOUT = int(len(req["files"])*180/500)  # Need to adjust timeout - larger requests take longer - estimate ~180 sec / 500 files
+            REQUEST_TIMEOUT = float(len(req["files"])*360/500)  # Need to adjust timeout - larger requests take longer - estimate ~360 sec / 500 files
 
             # ---- Step 3: Handle Request - Read variables from a specified file ----
             future = executor.submit(handle_request, req, conn)
             try:
                 result = future.result(timeout=REQUEST_TIMEOUT)
-                ack = send_control_signal(conn, result, True)  # Wait for ack back so we know when to move to next request
-                #log.debug(f"ack received: {ack}")
             except Exception as e:
                 future.cancel()
-                print(type(e).__name__,"dataman_server : ",e)
-                traceback.print_exc()   # not sure if my catching of exceptions, appending text, then rethrowing will prevent accurate traceback...
+                log.exception("Exception raised handling request, %s(%s)", type(e).__name__, e)
+                traceback.print_exc()
                 result = {"status":"error","message":str(e)}
-                send_control_signal(conn, result)
+
+            try:
+                send_control_signal(sock_lock, conn, result)
+                #receive_control_signal(sock_lock, conn, True)  # Wait for ack back so we know when to move to next request
+            except Exception as e:
+                log.exception("Send/recv final control signal exception, %s", e)
+
         log.info(f"Handled request:")
         log.info(f"\tVariables: {req.get('variables')}")
         log.info(f"\tNum Files: {len(req.get('files'))}")
@@ -759,10 +731,14 @@ def handle_control_connection(conn: socket.socket) -> None:
         log.exception(f"{type(e).__name__}({e})")
         traceback.print_exc()
     finally:
-        log.end_log(log_thread_handle)
-        conn.close()
-        if request_lock:
-            sem.release()
+        try: log.end_log(log_thread_handle)
+        except: pass
+        try: conn.close()
+        except: pass
+        try:
+            if request_lock:
+                sem.release()
+        except: pass
 
 def control_listener() -> None:
     # We don't try / except here, because if this fails, the program has fatally crashed - pass exception to OS

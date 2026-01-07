@@ -20,8 +20,7 @@ from typing import Union
 
 from Log import ADIOSDataManLog
 from dataman_server import receive_control_signal, send_control_signal, compute_checksum, VERSION as SERVER_VERSION, \
-    STREAM_METADATA, map_adios_type_to_numpy
-from tests.test_dataman_reader import reader_thread
+    STREAM_METADATA, map_adios_type_to_numpy, recv_bytes
 
 CONTROL_PORT = int(os.environ.get("DATAMAN_CONTROL_PORT", 50001))
 DATAMAN_PORT = int(os.environ.get("DATAMAN_PORT", 50002))
@@ -34,23 +33,11 @@ DATAMAN_BUFSIZE = 128000000
 DEBUG = False
 PERF = True
 
-VERSION = "2.2"    # Need a way to check versions - since server functions are imported
+VERSION = "2.3"    # Need a way to check versions - since server functions are imported
 
 log = ADIOSDataManLog(time.time(), "ADIOS2 DataMan Client", DEBUG, PERF)
 
-
-#
-# ---------------- Thread-Executed Functions ----------------
-#
-def send_steps_complete_thread(s: socket.socket, reader_status: dict, t_update: float = 5.0):
-    num_done = -1
-    while not reader_status["done"]:
-        num_done = reader_status["step_done"]
-        time.sleep(t_update)
-        log.debug("Sending steps done %s", num_done)
-        send_control_signal(s, {"status":"ok", "step_done": num_done, "done": False}, True)
-
-    send_control_signal(s, {"status":"ok", "step_done": reader_status["done"], "done": True}, True)
+sock_lock = threading.Lock()   # Lock for socket operations - send/recv - since we use same socket in multiple threads
 
 
 #
@@ -58,10 +45,11 @@ def send_steps_complete_thread(s: socket.socket, reader_status: dict, t_update: 
 #
 # Imported from dataman_server.py:
 # Functions:
-#     - TO BE REMOVED - append_text_to_exception(text: str,e: Exception) -> Exception
-#     - receive_control_signal(conn: socket.socket, timeout: float = 10.0) -> dict
-#     - send_control_signal(conn: socket.socket, signal: dict, block_until_ack: bool = True) -> dict
+#     - recv_bytes(conn: socket.socket, nbytes: int) -> bytes
+#     - receive_control_signal(sock_lock: threading.Lock, conn: socket.socket, raise_on_bad_status: bool = False, timeout: float = DEFAULT_TIMEOUT) -> dict
+#     - send_control_signal(sock_lock: threading.Lock, conn: socket.socket, signal: dict, timeout: float = DEFAULT_TIMEOUT) -> dict
 #     - compute_checksum(data: Union[np.ndarray,list], checksum_method: str) -> str
+#     - map_adios_type_to_numpy(adios_type: str)
 # Global vars:
 #     - VERSION as SERVER_VERSION
 
@@ -81,22 +69,6 @@ def open_socket_and_connect(server_host: str, timeout: float = DEFAULT_TIMEOUT) 
 
     return s
 
-def inquire_var_with_timeout(io: adios2.IO, varname: str, timeout: float = 1.0) -> adios2.Variable:
-    slp = 0.05
-    var = io.inquire_variable(varname)
-    t0 = time.time()
-    while var is None:
-        retry_count = 0
-        time.sleep(slp)
-        var = io.inquire_variable(varname)
-        retry_count += 1
-        if time.time() - t0 > timeout:
-            log.error("Did not inquire_variable(%s) successfully within timeout %s s, # retries %s", varname, timeout, retry_count)
-            break   # let caller determine if failure to inquire_variable is a fatal error or not
-        log.debug("Had to retry inquire_variable(%s) %s times, time elapsed %s s, sleep %s s, timeout %s s", varname, retry_count, time.time()-t0, slp, timeout)
-
-    return var
-
 def read_from_stream(s: socket.socket, io: adios2.IO, server_host: str, nfiles: int, varnames: list = None, timeout: float = DEFAULT_TIMEOUT) -> dict:
     log.debug("IO %s, server_host %s, varnames %s, timeout %s", io._name, server_host, varnames, timeout)
 
@@ -105,16 +77,10 @@ def read_from_stream(s: socket.socket, io: adios2.IO, server_host: str, nfiles: 
                        "Port": str(DATAMAN_PORT),
                        "Timeout": DATAMAN_TIMEOUT,
                        "MaxStepBufferSize": str(DATAMAN_BUFSIZE),
-                       "Threading": "false"})
+                       "Threading": "true"})
 
     data = {}
-    vars = []
-    vars_shp = []
     step_idx = -1
-
-    reader_status = {"step_done": step_idx, "done": False}
-    reader_status_send_thread = threading.Thread(target=send_steps_complete_thread, args=(s, reader_status))
-    reader_status_send_thread.start()
 
     t_dm_sync = time.perf_counter()
     with adios2.Stream(io, io._name, "r") as stream:
@@ -124,43 +90,34 @@ def read_from_stream(s: socket.socket, io: adios2.IO, server_host: str, nfiles: 
             nbytes = 0
             step_idx += 1
 
-            varmeta = inquire_var_with_timeout(io, "meta", timeout)
+            varmeta = io.inquire_variable("meta")
             meta = json.loads(stream.read(varmeta))
             data[f"meta_step_{step_idx}"] = meta
             chunk_frst = meta["chunk_frst"]
             chunk_last = meta["chunk_last"]
             chunk_size = meta["chunk_size"]    # Included since the last chunk will likely not be full of relevant data - only read the mem that has valid data
 
-            if len(vars) == 0:                 # Only inquire_variable once - this implies a contract with server that variable doesn't change size
-                for varname in varnames:
-                    vars.append(inquire_var_with_timeout(io, varname, timeout))
-                    vars_shp.append(vars[-1].shape())
-                    if varname not in data:  # TODO: need to handle other non-num types - string is the only one I can think of now - maybe it's not an issue
-                        np_type = map_adios_type_to_numpy(vars[-1].type())
-                        data[varname] = np.empty(vars_shp[-1][0:2] + [nfiles, ], dtype=np_type) + 1.0
-
-            for iv,(varname,vardata) in enumerate(zip(varnames,vars)):
-                if vardata is None:
+            for varname in varnames:
+                var = io.inquire_variable(varname)
+                if var is None:
                     raise RuntimeError(f"Failed to inquire variable {varname} from stream")
 
-                shape = vardata.shape()
-                if shape != vars_shp[iv]:  # See above comment about implied contract with server
-                    raise RuntimeError(f"Shape of variable has changed from initial inquire_variable().  Shape must be constant across steps")
-                log.debug("Reading variable: %s from stream, shape: %s, type: %s, step: %s", varname, shape, vardata.type(), step_idx)
-                #stream.read_in_buffer(vardata,data[varname][:,:,chunk_frst:chunk_last])
+                shape = var.shape()
+                if varname not in data:  # TODO: need to handle other non-num types - string is the only one I can think of now - maybe it's not an issue
+                    np_type = map_adios_type_to_numpy(var.type())
+                    data[varname] = np.empty(shape[0:2] + [nfiles,], dtype=np_type)
+                log.debug("Reading variable: %s from stream, shape: %s, type: %s, step: %d", varname, shape, var.type(), step_idx)
 
                 t0 = time.perf_counter()
-                data[varname][:,:,chunk_frst:chunk_last] = stream.read(vardata, count=shape[0:2] + [chunk_size,], start=[0,0,0])  # Assumption that data sent is 3D
+                data[varname][:,:,chunk_frst:chunk_last] = stream.read(var, count=shape[0:2] + [chunk_size,], start=[0,0,0])  # Assumption that data sent is 3D
                 t1 = time.perf_counter()
 
                 t_tot += t1-t0
                 nbytes += data[varname][:,:,chunk_frst:chunk_last].nbytes
 
             log.perf(t_tot, nbytes, "Read one 'step' of vars from DataMan stream, step: %d", step_idx)
-            reader_status["step_done"] = step_idx
 
-    reader_status["done"] = True
-    reader_status_send_thread.join()
+    log.debug("Stream read complete, %d steps read", step_idx)
 
     return data
 
@@ -186,17 +143,14 @@ def receive_all_files_all_vars(server_host: str, files: list, variables: list, s
         request["checksum"] = checksum_method
         if cast_to: request["cast_to"] = cast_to
 
-        send_control_signal(conn, request, False)  # Waits for ACK, checks for success
+        send_control_signal(sock_lock, conn, request)  # Waits for ACK, checks for success
+        receive_control_signal(sock_lock, conn, True)
 
         # ---- Receive Variables over Dataman ----
         filedata = read_from_stream(conn, io, server_host, len(files), variables)
 
-        # We have to invert the normal order here - receive overall "ok" from server (verifies server is tracking transmission completed successfully)
-        # Then we have to tell the server it's ok to move to next req / close conn - that's the meaning of "ok" here - not that the data is verified good
-        ack = receive_control_signal(conn, timeout, False)  # server's final word: did transmission complete?  don't raise, we need to tell server "ok"
-        # send_control_signal(conn, {"status":"ok","message":"request complete"}, True)
-        if ack.get("status") != "ok":
-            raise RuntimeError(f"Overall request error.  Server did not send 'status':'ok' at end of transmission: {ack.get('message')}")
+        receive_control_signal(sock_lock, conn, True, timeout)  # server's final word: did transmission complete?  don't raise, we need to tell server "ok"
+        # send_control_signal(sock_lock, conn, {"status":"ok","message":"request complete"})
 
         return filedata
     finally:
@@ -315,7 +269,8 @@ def request_stream_metadata(server_host: str, stream_var: str, timeout: float = 
             request["bufsize"] = DATAMAN_BUFSIZE
 
         s = open_socket_and_connect(server_host)
-        ret = send_control_signal(s, request, False)
+        send_control_signal(sock_lock, s, request)
+        ret = receive_control_signal(sock_lock, s)
 
         data = ret.get("message")    # message may be a variety of types, corresponding to the metadata var data type
 
@@ -354,7 +309,8 @@ def request_files_metadata(server_host: str, files: list, timeout: float = DEFAU
             request["variables"] = ["file_metadata"]
 
             s = open_socket_and_connect(server_host, timeout)    # need to open socket for each file requested
-            ret = send_control_signal(s, request, False)
+            send_control_signal(sock_lock, s, request)
+            ret = receive_control_signal(sock_lock, s)
 
             data[file] = ret.get("message")
 
@@ -416,11 +372,16 @@ def get_filename_from_int_list(prefix: str, int_list: list, postfix: str) -> lis
 # For debugging, remove later
 if __name__ == "__main__":
     try:
-        #svr = '127.0.0.1'
-        svr = '10.4.57.16'
+        local = False
+        if local:
+            svr = '127.0.0.1'
+            files = get_filename_from_int_list("E:\\circ_es_tf_normp_turb\\xgc.f3d.", list(range(2, 2002, 2)), ".bp")
+        else:
+            svr = '10.4.57.16'
+            files = get_filename_from_int_list("/datasets/circ_es_tf_rmp_turb_original_run/xgc.f3d.", list(range(2, 2002, 2)), ".bp")
+
         set_debug_messages(svr)
         #print(set_dataman_bufsize(svr, 256000000))
-        files = get_filename_from_int_list("/datasets/circ_es_tf_rmp_turb_original_run/xgc.f3d.", list(range(2, 2002, 2)), ".bp")
         #tmp = request_files_data(svr, files,['e_den', 'i_den'], [0, 0], [32, 73908], DEFAULT_TIMEOUT, cast_to='float')
         tmp = request_files_data(svr, files, ['e_den', 'i_den'], None, None, DEFAULT_TIMEOUT, cast_to='float')
         print(tmp)
