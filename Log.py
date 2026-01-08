@@ -5,12 +5,14 @@ Author: Tom Gade, University of Minnesota
 Date: 04 Dec 2025
 """
 
+import copy
 import logging
 import sys
 import time
 import inspect
 from contextvars import ContextVar
 
+import numpy as np
 
 # =========================
 # CONTEXT-LOCAL REQUEST START TIME
@@ -20,16 +22,27 @@ _request_t0 = ContextVar("request_t0", default=None)
 # ==========================
 # CUSTOM LOGGER
 # ==========================
+# Add a "perf" class for performance logging
+PERF = 15
+logging.PERF = PERF
+logging.addLevelName(PERF, "PERF")
+def perf(self, msg, *args, **kwargs):
+    if self.isEnabledFor(PERF):
+        self._log(PERF, msg, args, **kwargs)
+
+logging.Logger.perf = perf
+
 class ADIOSDataManLog:
-    def __init__(self, t0: float, name: str, debug: bool = False):
+    def __init__(self, t0: float, name: str, debug: bool = False, perf: bool = True):
         self.t0 = t0
         self._debug = debug
+        self._perf = perf
 
         self.logger = logging.getLogger(name)
         self.logger.propagate = False
-        self.logger.handlers.clear()
+        self.logger.handlers.clear()     # Expectation is that this logger fully owns its handlers
 
-        self.logger.setLevel(logging.DEBUG if self._debug else logging.INFO)
+        self.logger.setLevel(logging.DEBUG if self._debug else logging.PERF if self._perf else logging.INFO)
 
         handler = logging.StreamHandler(sys.stdout)
         handler.setFormatter(self._formatter())
@@ -41,7 +54,7 @@ class ADIOSDataManLog:
         if self._printed_header:
             return
 
-        legend = ("LVL: (D) Debug, (M) Info / Msg, (W) Warning, (E) Error, (F) Fatal / Exception / Critical")
+        legend = ("LVL: (D) Debug, (P) Perf, (M) Info / Msg, (W) Warning, (E) Error, (F) Fatal / Exception / Critical")
 
         header = (
             f"{'ELAPSED (S)':<12}  "
@@ -104,6 +117,7 @@ class ADIOSDataManLog:
                 # Short level tag
                 record.levelshort = {
                     logging.DEBUG: "(D)",
+                    logging.PERF: "(P)",
                     logging.INFO: "(M)",
                     logging.WARNING: "(W)",
                     logging.ERROR: "(E)",
@@ -138,7 +152,12 @@ class ADIOSDataManLog:
     # ==========================
     def set_debug(self, enabled: bool = True):
         self._debug = bool(enabled)
-        self.logger.setLevel(logging.DEBUG if self._debug else logging.INFO)
+        self.logger.setLevel(logging.DEBUG if self._debug else logging.PERF)
+
+    def set_perf(self, enabled:bool = True):
+        self._perf = bool(enabled)
+        if not self._debug:   # Perf is a logging level between debug and info - if debug is set, perf is always printed
+            self.logger.setLevel(logging.PERF if self._perf else logging.INFO)
 
     def begin_log(self):
         """Call at the start of handling a request to start elapsed time from now."""
@@ -148,9 +167,22 @@ class ADIOSDataManLog:
         """Call when request handling finishes to reset context."""
         _request_t0.reset(token)
 
+    def truncate_arg(self, arg):
+        arg_c = copy.deepcopy(arg)
+        if (isinstance(arg, list) or isinstance(arg, tuple)) and len(arg) > 2 and len(str(arg)) > 61:
+            arg_c = str(arg[0:2]) + f" ... (plus {len(arg)-2} more elems)"
+        elif isinstance(arg, dict):
+            for key in arg_c:
+                arg_c[key] = self.truncate_arg(arg_c[key])
+        return arg_c
+
     def debug(self, msg, *args):
+        if not self._debug:
+            return
+        args_c = tuple(self.truncate_arg(arg) for arg in args)
+
         self.print_header_maybe()
-        self.logger.debug(msg, *args, stacklevel=2)
+        self.logger.debug(msg, *args_c, stacklevel=2)
 
     def info(self, msg, *args):
         self.print_header_maybe()
@@ -167,3 +199,18 @@ class ADIOSDataManLog:
     def exception(self, msg, *args):
         self.print_header_maybe()
         self.logger.exception(msg, *args, stacklevel=2)
+
+    def perf(self, pc_time, nbytes, msg, *args):   # make sure to pass string and args as ("<message> %.<n>f", <number>) instead of (f"<message> {<num>:.<n>f}) for performance
+        if not self._perf:
+            return
+        #self.print_header_maybe()    # Don't want to print header in performance section.  Leaving commented out for awareness
+        if pc_time and nbytes:  # at least force caller to specify as 0 if a time isn't part of the call
+            _bps = 8 * nbytes / pc_time / 1e6
+            if _bps > 1000:
+                self.logger.perf("Elapsed time: %2.4f s, Gbps: %3.3f - " + msg, pc_time, _bps/1000, *args)
+            else:
+                self.logger.perf("Elapsed time: %2.4f s, Mbps: %3.3f - " + msg, pc_time, _bps, *args)
+        elif pc_time:
+            self.logger.perf("Elapsed time: %2.4f s - " + msg, pc_time, *args)
+        else:
+            self.logger.perf(msg, *args)

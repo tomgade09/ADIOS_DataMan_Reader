@@ -4,9 +4,9 @@
 # simply pushing the changes to the github repo.
 # TLDR: RUN THIS FIRST
 
-set -e
 cd /app
-git pull origin master
+GIT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
+git pull origin $GIT_BRANCH
 
 # Check if first arg exists and equals "use_dot"
 if [[ -n "$1" && "$1" == "use_dot" ]]; then
