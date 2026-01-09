@@ -33,7 +33,7 @@ DATAMAN_BUFSIZE = 128000000
 DEBUG = False
 PERF = False
 
-VERSION = "2.3.1"    # Need a way to check versions - since server functions are imported
+VERSION = "2.3.2"    # Need a way to check versions - since server functions are imported
 
 log = ADIOSDataManLog(time.time(), "ADIOS2 DataMan Client", DEBUG, PERF)
 
@@ -375,10 +375,11 @@ def get_filename_from_int_list(prefix: str, int_list: list, postfix: str) -> lis
 # For debugging, remove later
 if __name__ == "__main__":
     try:
-        local = False
+        local = True
         if local:
             svr = '127.0.0.1'
-            files = get_filename_from_int_list("E:\\circ_es_tf_normp_turb\\xgc.f3d.", list(range(2, 2002, 2)), ".bp")
+            #files = get_filename_from_int_list("E:\\circ_es_tf_normp_turb\\xgc.f3d.", list(range(2, 2002, 2)), ".bp")
+            files = "E:\\circ_es_tf_normp_turb\\xgc.mesh.bp"
         else:
             svr = '10.4.57.16'
             files = get_filename_from_int_list("/datasets/circ_es_tf_rmp_turb_original_run/xgc.f3d.", list(range(2, 2002, 2)), ".bp")
@@ -386,7 +387,8 @@ if __name__ == "__main__":
         set_debug_messages(svr)
         #print(set_dataman_bufsize(svr, 256000000))
         #tmp = request_files_data(svr, files,['e_den', 'i_den'], [0, 0], [32, 73908], DEFAULT_TIMEOUT, cast_to='float')
-        tmp = request_files_data(svr, files, ['e_den', 'i_den'], None, None, DEFAULT_TIMEOUT, cast_to='float')
+        #tmp = request_files_data(svr, files, ['e_den', 'i_den'], None, None, DEFAULT_TIMEOUT, cast_to='float')
+        tmp = request_files_data(svr, files, '', None, None)
         print(tmp)
     except KeyboardInterrupt:
         print("Shutting down")

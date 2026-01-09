@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError
 
 from Log import ADIOSDataManLog
 
-VERSION = "2.3.1"
+VERSION = "2.3.2"
 
 #
 # ---------------- Configuration ----------------
@@ -158,16 +158,16 @@ def safe_close_bp(io: adios2.IO, en: adios2.Engine) -> None:
 
     return io, en
 
-def fix_shape(shp: tuple) -> tuple:
+def fix_shape(shp: list) -> list:
     # Purpose is to properly format the tuple used to create appropriately sized numpy arrays
     if len(shp) == 0:
-        shp = (1,1)
+        shp = [1,1]
     elif len(shp) == 1:
-        shp = shp + (1,)
+        shp = list(shp) + [1,]
     elif len(shp) == 2:
         pass
     elif shp[2] > 1: # len(shp) > 2
-        shp = shp[0:2]
+        shp = list(shp[0:2])
 
     return shp
 
@@ -381,7 +381,7 @@ def load_data_thread(n_ts_in_buf: int, chunks: int, vars: dict, q: Queue, meta: 
                 np_type = map_adios_type_to_numpy(cast_to if cast_to is not None else vars[varname]["Type"])
                 vardata[varname] = np.zeros(shape=shp + [n_ts_in_buf,], dtype=np_type)
                 nbytes += vardata[varname].nbytes
-                log.debug("Buffer array created for variable %s, shape %s, nbytes %s", )
+                log.debug("Buffer array created for variable %s, shape %s, nbytes %s", varname, shp+[n_ts_in_buf,], vardata[varname].nbytes)
 
             ch_frst = ch_id*n_ts_in_buf
             ch_last = (ch_id+1)*n_ts_in_buf if (ch_id+1)*n_ts_in_buf < len(files) else len(files)
@@ -709,7 +709,7 @@ def handle_control_connection(conn: socket.socket) -> None:
                     raise ValueError(f"File not found, {f}")
             send_control_signal(sock_lock, conn, {"status":"ok","message":"Request validated.  Serving."})
             global REQUEST_TIMEOUT
-            REQUEST_TIMEOUT = float(len(req["files"])*360/500)  # Need to adjust timeout - larger requests take longer - estimate ~360 sec / 500 files
+            REQUEST_TIMEOUT = max(float(len(req["files"])*360/500),30.0)  # Need to adjust timeout - larger requests take longer - estimate ~360 sec / 500 files
 
             # ---- Step 3: Handle Request - Read variables from a specified file ----
             future = executor.submit(handle_request, req, conn)
