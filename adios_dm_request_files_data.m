@@ -1,5 +1,12 @@
 function [data, meta] = adios_dm_request_files_data(server_host, files, variables, starts, counts, cast_to, timeout, checksum_method)
     % dataman_client_request_files_data: request multiple variables and files / timesteps from DataMan server
+    if nargin < 4
+        starts = [];
+        counts = [];
+    end
+    if nargin == 4 && ~isempty(starts)
+        error("adios_dm_request_files_data: if starts is specified, counts must also be specified");
+    end
     if nargin < 6
         cast_to = '';
     end
@@ -18,10 +25,13 @@ function [data, meta] = adios_dm_request_files_data(server_host, files, variable
         server_host = '10.4.57.16';
     end
 
-    if (isstring(files) && numel(files) > 1) || (isstring(variables) && numel(variables) > 1)
-        error("dataman_client_request_files_data: String arrays not supported");
+    if (isstring(files))  % If string or string array, convert to cell array
+        files = cellstr(files);
     end
-    if isstring(files) || ischar(files)
+    if (isstring(variables) && numel(variables) > 1)  % If string array, convert to cell array
+        variables = cellstr(variables);
+    end
+    if ischar(files)
         files = split(files, ',');   % has side effect of putting non comma-delimited strings into a 1x1 cell array
     end
     if isstring(variables) || ischar(variables)
@@ -49,12 +59,8 @@ function [data, meta] = adios_dm_request_files_data(server_host, files, variable
     end
 
     dm_mod = py.importlib.import_module('dataman_client');
-    if perf
-        py.dataman_client.set_client_perf_messages(true);
-    end
-    if debug
-        py.dataman_client.set_debug_messages(server_host, true);
-    end
+    py.dataman_client.set_client_perf_messages(perf);
+    py.dataman_client.set_debug_messages(server_host, debug);
 
     % convert to py.list
     files_py = py.list(files);

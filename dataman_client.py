@@ -24,7 +24,7 @@ from dataman_server import receive_control_signal, send_control_signal, compute_
 
 CONTROL_PORT = int(os.environ.get("DATAMAN_CONTROL_PORT", 50001))
 DATAMAN_PORT = int(os.environ.get("DATAMAN_PORT", 50002))
-DATAMAN_TIMEOUT = "30.0"
+DATAMAN_TIMEOUT = "90.0"  # Sometimes assembling the chunk takes a little bit, so this is a bit longer
 DEFAULT_TIMEOUT = 20.0
 DEFAULT_CKSUM = "none"
 STREAM_UUID = "client-" + uuid.uuid4().hex[:12]
@@ -214,6 +214,8 @@ def request_files_data(server_host: str, files: Union[str, list], variables: Uni
         if variables == ['']:
             file_meta = request_files_metadata(server_host, files)  # we check below - if multiple files are specified, they have to be timestep type
             variables = list(file_meta[files[0]].keys())
+            if cast_to is not None and cast_to != '':
+                log.warning("cast_to specified (%s), and all variables are being read from files.  Often files may have multiple types of vars (int, float, etc).  This may not be what the caller intended.", cast_to)
 
         if isinstance(starts,list) and len(starts) == 0:
             starts = None
@@ -223,14 +225,14 @@ def request_files_data(server_host: str, files: Union[str, list], variables: Uni
             checksum_method = "none"
 
         f_is_ts = lambda nm : bool(re.fullmatch(r"xgc\.[^.]+\.\d{5}\.bp", os.path.basename(nm)))
-        f_ftype = lambda nm : os.path.basename(nm).split('.')[1]
+        f_ftype = lambda nm, is_ts : os.path.basename(nm).split('.')[1] if is_ts else ""
 
-        is_timestep = f_is_ts(files[0])  # if is_timestep, we form 3D np.ndarrays to store data in.  Otherwise, server returns just a dictionary indexed by filename
-        file_type = f_ftype(files[0]) if is_timestep else ""
+        is_timestep = f_is_ts(files[0])
+        file_type = f_ftype(files[0], is_timestep)
         for file in files:
-            if is_timestep != f_is_ts(file) or not is_timestep:  # need to be able to count on handling files consistently - variables need to be the same between all handled files
+            if is_timestep != f_is_ts(file):  # need to be able to count on handling files consistently - variables need to be the same between all handled files
                 raise ValueError("If multiple files are specified, all files must be timesteps (e.g. xgc.*.XXXXX.bp).  Put other files in other requests")
-            if is_timestep and f_ftype(file) != file_type:
+            if is_timestep and f_ftype(file, is_timestep) != file_type:
                 raise ValueError("All timestep files must be of same type (3d, f3d, 2d, fsourcediag, etc)")
 
         # ---- Step 2: Request variable data in all files from server ----

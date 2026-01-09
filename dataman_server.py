@@ -38,7 +38,7 @@ MAX_MSG_LEN = int(os.environ.get("DATAMAN_MAX_MSG_LEN", 10_000_000))
 RECV_BUF = 16 * 1024
 REQUEST_TIMEOUT = 180.0  # seconds
 DATAMAN_BUFSIZE = 128000000
-DATAMAN_TIMEOUT = "30.0"
+DATAMAN_TIMEOUT = "90.0"
 DEFAULT_TIMEOUT = 20.0      # for sockets and semaphore
 BASE_FOLDER = "/datasets/"  # name of base folder mounted to docker container
 STREAM_METADATA = ["base_folder","dataman_port","dataman_bufsize","dataman_timeout","server_version","shutdown_server","is_debug"]
@@ -381,6 +381,7 @@ def load_data_thread(n_ts_in_buf: int, chunks: int, vars: dict, q: Queue, meta: 
                 np_type = map_adios_type_to_numpy(cast_to if cast_to is not None else vars[varname]["Type"])
                 vardata[varname] = np.zeros(shape=shp + [n_ts_in_buf,], dtype=np_type)
                 nbytes += vardata[varname].nbytes
+                log.debug("Buffer array created for variable %s, shape %s, nbytes %s", )
 
             ch_frst = ch_id*n_ts_in_buf
             ch_last = (ch_id+1)*n_ts_in_buf if (ch_id+1)*n_ts_in_buf < len(files) else len(files)
@@ -602,7 +603,8 @@ def handle_request(req: dict, s: socket.socket) -> dict:
         #    var_list.append(io.define_variable(varname, buf[varname], buf[varname].shape, [0]*len(shp), buf[varname].shape, True))
 
         for varname in variables:
-            shp = fix_shape(avail_vars[varname]["Shape"]) + [n_ts_in_buf,]
+            s = count if count is not None else avail_vars[varname]["Shape"]
+            shp = fix_shape(s) + [n_ts_in_buf,]
             np_type = map_adios_type_to_numpy(cast_to if cast_to is not None else avail_vars[varname]["Type"])
             var_list.append(io.define_variable(varname, np.empty(shp, dtype=np_type), shp, [0]*len(shp), shp, True))
 
