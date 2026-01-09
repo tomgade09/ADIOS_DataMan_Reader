@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError
 
 from Log import ADIOSDataManLog
 
-VERSION = "2.3"
+VERSION = "2.3.1"
 
 #
 # ---------------- Configuration ----------------
@@ -376,7 +376,8 @@ def load_data_thread(n_ts_in_buf: int, chunks: int, vars: dict, q: Queue, meta: 
             vardata = {}                                                                                  # TODO: consider 2-dict ring buffer
             nbytes = 0
             for varname in varnames:
-                shp = fix_shape(vars[varname]["Shape"])
+                c = count if count is not None else vars[varname]["Shape"]
+                shp = fix_shape(c)
                 np_type = map_adios_type_to_numpy(cast_to if cast_to is not None else vars[varname]["Type"])
                 vardata[varname] = np.zeros(shape=shp + [n_ts_in_buf,], dtype=np_type)
                 nbytes += vardata[varname].nbytes

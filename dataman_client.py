@@ -33,7 +33,7 @@ DATAMAN_BUFSIZE = 128000000
 DEBUG = False
 PERF = False
 
-VERSION = "2.3"    # Need a way to check versions - since server functions are imported
+VERSION = "2.3.1"    # Need a way to check versions - since server functions are imported
 
 log = ADIOSDataManLog(time.time(), "ADIOS2 DataMan Client", DEBUG, PERF)
 
@@ -181,15 +181,16 @@ def request_files_data(server_host: str, files: Union[str, list], variables: Uni
         assert(VERSION == request_server_version(server_host))  # Check that running server reports same version
 
         # ---- Step 1: Sanitize / check inputs and guard from improper values ----
+        all_is = lambda chklist, chktype: all(isinstance(c,chktype) for c in chklist)
         if not isinstance(server_host, str):
-            raise TypeError("Server_host must be a string")
-        if not isinstance(files, str) and not (isinstance(files, list) and isinstance(files[0], str)):
+            raise TypeError("Server_host must be an IP address in a string")
+        if not (isinstance(files, str) or (isinstance(files, list) and all_is(files, str))):
             raise TypeError("Files must be either a filename string or a list of filename strings")
-        if not isinstance(variables, str) and not (isinstance(variables, list) and isinstance(variables[0], str)):
+        if not (isinstance(variables, str) or (isinstance(variables, list) and all_is(variables, str))):
             raise TypeError("Variables must be either a string or a (1D) list of variable strings")
-        if not (starts is None or (isinstance(starts, list) and (len(starts) == 0 or isinstance(starts[0], Number)))):
+        if not (starts is None or (isinstance(starts, list) and (len(starts) == 0 or all_is(starts, Number)))):
             raise TypeError("Starts must be None, an empty list, or a list of number(s)")
-        if not (counts is None or (isinstance(counts, list) and (len(counts) == 0 or isinstance(counts[0], Number)))):
+        if not (counts is None or (isinstance(counts, list) and (len(counts) == 0 or all_is(counts, Number)))):
             raise TypeError("Counts must be None, an empty list, or a list of number(s)")
 
         # Valid forms for variables (similar for count and start, just swap 'numeric' in for 'string', strings/CSVs not supported for those):
