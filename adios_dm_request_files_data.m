@@ -20,6 +20,8 @@ function [data, meta] = adios_dm_request_files_data(server_host, files, variable
     debug = false;
     git_pull = false;
     capture_diary = false;
+    set_buf = true;
+    buf = 256000000;
 
     if (strcmpi(server_host, '0.0.0.0') || isempty(py.list(server_host)))
         server_host = '10.4.57.16';
@@ -61,6 +63,9 @@ function [data, meta] = adios_dm_request_files_data(server_host, files, variable
     dm_mod = py.importlib.import_module('dataman_client');
     py.dataman_client.set_client_perf_messages(perf);
     py.dataman_client.set_debug_messages(server_host, debug);
+    if set_buf
+        py.dataman_client.set_dataman_bufsize(server_host, buf);
+    end
 
     % convert to py.list
     files_py = py.list(files);
