@@ -14,6 +14,7 @@ import uuid
 import time
 import threading
 import traceback
+import subprocess
 import numpy as np
 from numbers import Number
 from typing import Union
@@ -27,13 +28,14 @@ DATAMAN_PORT = int(os.environ.get("DATAMAN_PORT", 50002))
 DATAMAN_TIMEOUT = "120.0"  # Sometimes assembling the chunk takes a little bit, so this is a bit longer
 DEFAULT_TIMEOUT = 20.0
 DEFAULT_CKSUM = "none"
-STREAM_UUID = "client-" + uuid.uuid4().hex[:12]
+STREAM_UUID = "client-" + uuid.uuid4().hex[:12]  # This being a global imposes the requirement that these calls not be executed from multiple threads at the same time
 RECV_BUF = 16 * 1024
-DATAMAN_BUFSIZE = 512_000_000
+DATAMAN_BUFSIZE = 1024_000_000
 DEBUG = False
 PERF = False
 
-VERSION = "2.4.1"    # Need a way to check versions - since server functions are imported
+VERSION = "2.5"    # Need a way to check versions - since server functions are imported
+#GIT_HASH = subprocess.check_output(['git', 'rev-parse', '--short', 'HEAD']).decode('ascii').strip()
 
 log = ADIOSDataManLog(time.time(), "ADIOS2 DataMan Client", DEBUG, PERF)
 
@@ -92,9 +94,13 @@ def read_from_stream(s: socket.socket, io: adios2.IO, server_host: str, nfiles: 
             varmeta = io.inquire_variable("meta")
             meta = json.loads(stream.read(varmeta))
             data[f"meta_step_{step_idx}"] = meta
+            status = meta.get("status", "error")
+            message = meta.get("message", "no status or message returned")
             chunk_frst = meta["chunk_frst"]
             chunk_last = meta["chunk_last"]
             chunk_size = meta["chunk_size"]    # Included since the last chunk will likely not be full of relevant data - only read the mem that has valid data
+            if status != "ok":
+                raise RuntimeError(f"{status}: {message}")
 
             for varname in varnames:
                 var = io.inquire_variable(varname)
@@ -255,6 +261,7 @@ def request_stream_metadata(server_host: str, stream_var: str, timeout: float = 
         if not stream_var == "server_version":  # Avoid an infinite recursion bug
             assert(VERSION == request_server_version(server_host))  # Check that running server reports same version
 
+        # STREAM_METADATA = ["base_folder","dataman_port","dataman_bufsize","dataman_timeout","server_version","shutdown_server","is_debug","is_perf","last_succ"]
         if stream_var not in STREAM_METADATA:
             raise ValueError(f"ERROR:  dataman_client : request_files_data : requested stream metadata variable is not a valid option: {stream_var}, options: {STREAM_METADATA}")
 
@@ -262,7 +269,7 @@ def request_stream_metadata(server_host: str, stream_var: str, timeout: float = 
         request = {}
         request["stream"] = stream
         request["files"] = ["dummy.bp"]
-        request["variables"] = [stream_var]    # STREAM_METADATA = ["base_folder","dataman_port","dataman_bufsize","dataman_timeout","server_version","shutdown_server","is_debug","is_perf"]
+        request["variables"] = [stream_var]
         if set_val and stream_var == "is_debug":
             request["debug"] = DEBUG
         if set_val and stream_var == "is_perf":
@@ -352,6 +359,9 @@ def request_server_version(server_host: str, timeout: float = DEFAULT_TIMEOUT) -
 
 def request_is_debug(server_host: str, timeout: float = DEFAULT_TIMEOUT) -> bool:
     return request_stream_metadata(server_host, "is_debug", timeout)
+
+def request_time_since_last_succ(server_host: str, timeout: float = DEFAULT_TIMEOUT) -> int:
+    return time.time() - request_stream_metadata(server_host, "last_succ", timeout)
 
 def shutdown_server(server_host: str, timeout: float = DEFAULT_TIMEOUT) -> str:
     return request_stream_metadata(server_host, "shutdown_server", timeout)

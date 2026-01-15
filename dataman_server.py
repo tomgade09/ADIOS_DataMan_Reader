@@ -18,15 +18,17 @@ import time
 import struct
 import hashlib
 import traceback
+import subprocess
 from queue import Queue
 from pathlib import Path
 from typing import Union
 from contextvars import copy_context
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from concurrent.futures import ThreadPoolExecutor, TimeoutError, as_completed
 
 from Log import ADIOSDataManLog
 
-VERSION = "2.4.1"
+VERSION = "2.5"
+#GIT_HASH = subprocess.check_output(['git', 'rev-parse', '--short', 'HEAD']).decode('ascii').strip()
 
 #
 # ---------------- Configuration ----------------
@@ -38,20 +40,24 @@ MAX_WORKERS = int(os.environ.get("DATAMAN_MAX_WORKERS", 5))
 MAX_MSG_LEN = int(os.environ.get("DATAMAN_MAX_MSG_LEN", 10_000_000))
 RECV_BUF = 16 * 1024
 REQUEST_TIMEOUT = 180.0  # seconds
-DATAMAN_BUFSIZE = 512_000_000
+DATAMAN_BUFSIZE = 1024_000_000
 DATAMAN_TIMEOUT = "120.0"
 DEFAULT_TIMEOUT = 20.0      # for sockets and semaphore
 BASE_FOLDER = "/datasets/"  # name of base folder mounted to docker container
 #BASE_FOLDER = "F:\\"
-STREAM_METADATA = ["base_folder","dataman_port","dataman_bufsize","dataman_timeout","server_version","shutdown_server","is_debug"]
+STREAM_METADATA = ["base_folder","dataman_port","dataman_bufsize","dataman_timeout","server_version","shutdown_server","is_debug","is_perf","last_succ"]
+CONCURRENT_READS = 4
 SERVER_RUNNING = True
 DEBUG = False
 PERF = True
 
+last_lock = threading.Lock()   # lock for updating timesteps
+LAST_SUCC = {}                 # dict of last successful dataman buffer write per stream, format {stream:time.time()}
+
 # Max buffer size to autonegotiate if original request doesn't fit in buffer
 # Be careful here - dataman will allocate a buffer for each step and deallocate only after client reads that step
 # If reader is slow / writer is a lot faster, system memory may fill up
-MAX_DM_BUFSIZE = 2_048_000_000
+#MAX_DM_BUFSIZE = 2_048_000_000  # Not implemented now
 
 log = ADIOSDataManLog(time.time(), "ADIOS2 DataMan Server", DEBUG, PERF)
 
@@ -188,7 +194,7 @@ def fix_shape(shape: list) -> (list, list, list):
 def read_from_file_into_buf(io: adios2.IO, buf: dict, fname: str, varnames: list, start: list = None, count: list = None) -> None:
     nbytes = 0
     dt = 0
-    with adios2.Stream(io, fname, "r") as stream:
+    with adios2.Stream(fname, "r") as stream:
         for s in stream.steps():
             if buf is not None:
                 log.debug("Reading into buffer step: %s, file: %s", stream.current_step(), fname)
@@ -243,18 +249,34 @@ def load_data_thread(n_ts_in_buf: int, chunks: int, vars_attrs: dict, q: Queue, 
             ch_frst = ch_id*n_ts_in_buf
             ch_last = (ch_id+1)*n_ts_in_buf if (ch_id+1)*n_ts_in_buf <= len(files) else len(files)
             files_chunk = files[ch_frst:ch_last]
+            chunk_meta["status"] = "ok"
+            chunk_meta["message"] = ""
             chunk_meta["chunk_id"] = ch_id
             chunk_meta["chunk_frst"] = ch_frst
             chunk_meta["chunk_last"] = ch_last
             chunk_meta["chunk_size"] = ch_last - ch_frst
 
             t1 = time.perf_counter()
-            view = {}
-            for i_f, file in enumerate(files_chunk):
-                for varname in varnames:
-                    view[varname] = vardata[varname][..., i_f] if len(files) > 1 else vardata[varname]
+            futures = {}
 
-                read_from_file_into_buf(io, view, file, varnames, start, count)
+            with ThreadPoolExecutor(max_workers=CONCURRENT_READS) as executor:
+                for i_f, file in enumerate(files_chunk):
+                    view = {}
+                    for varname in varnames:
+                        view[varname] = vardata[varname][..., i_f] if len(files) > 1 else vardata[varname]
+
+                    #read_from_file_into_buf(io, view, file, varnames, start, count)
+                    # this is done to mitigate file errors - there may be a few lingering in my dataset due to drive firmware failure during transfer
+                    future = executor.submit(read_from_file_into_buf, io, view, file, varnames, start, count)
+                    futures[future] = file
+
+                for future in as_completed(futures):
+                    file = ""  # in case getting filename fails
+                    try:
+                        file = futures[future]
+                        future.result(timeout=DEFAULT_TIMEOUT)
+                    except Exception as e:
+                        raise RuntimeError(f"File read timeout.  File may be corrupted: {file}") from e
 
             if cast_to is not None:
                 np_type = adios2.type_adios_to_numpy(cast_to)
@@ -273,6 +295,7 @@ def load_data_thread(n_ts_in_buf: int, chunks: int, vars_attrs: dict, q: Queue, 
             if DEBUG:
                 t4 = time.perf_counter()
                 log.perf(t4-t0, nbytes, "Total time of chunk processing (includes blocking due to full queue, size 2) - allocate zeros array, form meta, read data from disk, put to queue")
+
     except Exception as e:
         q.put(({"status":"error", "message":str(e)}, np.zeros(1)))
     finally:  # Sentinel to signal end of stream
@@ -442,6 +465,7 @@ def handle_request(req: dict, s: socket.socket) -> dict:
         count = req.get("count",None)  # count is set to [len(dim)] if counts in None
 
         meta = {"status": "ok",        # Template for defining the variable on the stream
+                "message": "",
                 "chunk_id": 0,
                 "chunk_frst": 0,
                 "chunk_last": 0,
@@ -499,6 +523,10 @@ def handle_request(req: dict, s: socket.socket) -> dict:
                 log.perf(t1-t0, nbytes, "Wrote data to DataMan stream")
                 log.debug("Elapsed time: %2.4f s - Total stream loop time", t1-t0_d)
 
+                with last_lock:
+                    global LAST_SUCC
+                    LAST_SUCC[stream] = time.time()
+
         if q.get() is not None:
             raise RuntimeError("Writer appears not to have consumed all data - sentinel 'None' not reached")
 
@@ -518,6 +546,12 @@ def handle_request(req: dict, s: socket.socket) -> dict:
 # -------------------- Control TCP listener --------------------
 def handle_control_connection(conn: socket.socket) -> None:
     request_lock = False
+    global LAST_SUCC
+    global REQUEST_TIMEOUT
+    global DEBUG
+    global PERF
+    global SERVER_RUNNING
+
     try:
         log_thread_handle = log.begin_log()
 
@@ -557,27 +591,25 @@ def handle_control_connection(conn: socket.socket) -> None:
             send_control_signal(sock_lock, conn, {"status": "ok", "message": VERSION})
         elif req["variables"][0].lower() == "is_debug":
             if "debug" in req:
-                global DEBUG
                 DEBUG = req.get("debug", DEBUG)   # if key is not present, is request to get value, not set
                 log.set_debug(DEBUG)
             send_control_signal(sock_lock, conn, {"status": "ok", "message": DEBUG})
         elif req["variables"][0].lower() == "is_perf":
             if "perf" in req:
-                global PERF
                 PERF = req.get("perf", PERF)
                 log.set_perf(PERF)
             send_control_signal(sock_lock, conn, {"status": "ok", "message": PERF})
+        elif req["variables"][0].lower() == "last_succ":
+            send_control_signal(sock_lock, conn, {"status": "ok", "message":LAST_SUCC.get(req.get("stream","none"), None)})
         elif req["variables"][0].lower() == "shutdown_server":
             send_control_signal(sock_lock, conn, {"status":"ok", "message":"server shutting down"})
-            global SERVER_RUNNING     # Kill switch just in case
-            SERVER_RUNNING = False
+            SERVER_RUNNING = False  # Kill switch just in case
         else:
             for f in req["files"]:
                 if not Path(f).exists():
                     send_control_signal(sock_lock, conn, {"status": "error", "message": "file not found"})
                     raise ValueError(f"File not found, {f}")
             send_control_signal(sock_lock, conn, {"status":"ok","message":"Request validated.  Serving."})
-            global REQUEST_TIMEOUT
             REQUEST_TIMEOUT = max(float(len(req["files"])*360/500),30.0)  # Need to adjust timeout - larger requests take longer - estimate ~360 sec / 500 files
 
             # ---- Step 3: Handle Request - Read variables from a specified file ----
@@ -593,14 +625,18 @@ def handle_control_connection(conn: socket.socket) -> None:
 
             try:
                 send_control_signal(sock_lock, conn, result)
-                #receive_control_signal(sock_lock, conn, True)
+                # receive_control_signal(sock_lock, conn, True)
             except Exception as e:
                 log.exception("Send/recv final control signal exception, %s", e)
 
-        log.info("Handled request:")
+        with last_lock:
+            LAST_SUCC.pop(req["stream"], None)
+
+        log.info("Successfully handled request:")
         log.info("\tStream:    %s", req.get('stream'))
         log.info("\tFiles:     %s", log.truncate_arg(req.get('files')))
         log.info("\tVariables: %s", log.truncate_arg(req.get('variables')))
+
     except Exception as e:
         log.exception(f"{type(e).__name__}({e})")
         traceback.print_exc()
@@ -629,6 +665,7 @@ def control_listener() -> None:
             t = threading.Thread(target=handle_control_connection,args=(conn,),daemon=True)
             t.start()
             log.info(f"Request handling complete for addr {addr}")
+            print("================================================================")
             print("")
             print("")
         except Exception as e:  # Treat request exceptions as non-fatal (inside while True) - discard request and keep listening
@@ -638,7 +675,6 @@ def control_listener() -> None:
             #conn.close()  # is executed inside handle_control_connection - t.start() does not block so if done here, the conn closes right away
 
     s.close()
-
 
 if __name__ == "__main__":
     try:

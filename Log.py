@@ -112,7 +112,7 @@ class ADIOSDataManLog:
         class _Formatter(logging.Formatter):
             def format(inner_self, record):
                 elapsed = record.created - (_request_t0.get() or self.t0)
-                record.elapsed = f"[{elapsed:010.4f}]"
+                record.elapsed = f"[{elapsed:010.3f}]"
 
                 # Short level tag
                 record.levelshort = {
@@ -140,8 +140,8 @@ class ADIOSDataManLog:
         fmt = (
             "%(elapsed)s  "
             "%(levelshort)-4s "
-            "%(caller)-32s "
-            "%(funcNameLoc)-32s "
+            "%(caller)-34s "
+            "%(funcNameLoc)-34s "
             "%(message)s"
         )
 

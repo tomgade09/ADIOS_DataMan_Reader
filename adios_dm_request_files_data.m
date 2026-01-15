@@ -20,8 +20,8 @@ function [data, meta] = adios_dm_request_files_data(server_host, files, variable
     debug = false;
     git_pull = false;
     capture_diary = false;
-    set_buf = true;
-    buf = 256000000;
+    set_buf = false;
+    buf = 512000000;
 
     if (strcmpi(server_host, '0.0.0.0') || isempty(py.list(server_host)))
         server_host = '10.4.57.16';
