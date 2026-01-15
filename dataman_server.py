@@ -21,11 +21,12 @@ import traceback
 from queue import Queue
 from pathlib import Path
 from typing import Union
+from contextvars import copy_context
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 
 from Log import ADIOSDataManLog
 
-VERSION = "2.4"
+VERSION = "2.4.1"
 
 #
 # ---------------- Configuration ----------------
@@ -450,8 +451,10 @@ def handle_request(req: dict, s: socket.socket) -> dict:
 
         # Start separate thread whose job it is to load data to the queue - dataman starts transfer after loaded
         q = Queue(maxsize=2)
-        file_load_thread = threading.Thread(target=load_data_thread,args=(n_ts_in_buf, steps, avail_vars, q, meta.copy(),
-                                                                          variables, files, start, count, cast_to))
+
+        ctx = copy_context()      # Allows capturing "ContextVar"s - thread-local variables - the only one is in Log to capture t0 at thread start
+        file_load_thread = threading.Thread(target=ctx.run,args=(load_data_thread, n_ts_in_buf, steps, avail_vars, q,
+                                                                 meta.copy(), variables, files, start, count, cast_to))
         file_load_thread.start()
 
         varmeta = io.define_variable("meta", json.dumps(meta))

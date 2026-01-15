@@ -33,7 +33,7 @@ DATAMAN_BUFSIZE = 512_000_000
 DEBUG = False
 PERF = False
 
-VERSION = "2.4"    # Need a way to check versions - since server functions are imported
+VERSION = "2.4.1"    # Need a way to check versions - since server functions are imported
 
 log = ADIOSDataManLog(time.time(), "ADIOS2 DataMan Client", DEBUG, PERF)
 
