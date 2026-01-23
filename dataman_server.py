@@ -27,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError, as_completed
 
 from Log import ADIOSDataManLog
 
-VERSION = "2.5"
+VERSION = "2.5.1"
 #GIT_HASH = subprocess.check_output(['git', 'rev-parse', '--short', 'HEAD']).decode('ascii').strip()
 
 #

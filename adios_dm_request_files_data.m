@@ -108,30 +108,63 @@ function [data, meta] = adios_dm_request_files_data(server_host, files, variable
 end
 
 function arr_m = cast_numpy_to_matlab(arr_n)
-    try
-        switch char(arr_n.dtype.name)
-            case 'float64'
-                arr_m = double(arr_n);
-            case 'float32'
-                arr_m = single(arr_n);
-            case 'int32'
-                arr_m = int32(arr_n);
-            case 'int64'
-                arr_m = int64(arr_n);
-            case 'uint32'
-                arr_m = uint32(arr_n);
-            case 'uint64'
-                arr_m = uint64(arr_n);
-            case 'char'
-                arr_m = char(arr_n);
-            case 'bytes'
-                arr_m = native2unicode(uint8(arr_n), 'UTF-8');
-            case 'bool'
-                arr_m = logical(arr_n);
-            otherwise
-                arr_m = arr_n;  % i.e. no idea what it is
+    switch char(arr_n.dtype.name)
+        case 'float64'
+            %arr_m = double(arr_n);
+            arr_m = cast_chunks(@(arr) double(arr), 'double');
+        case 'float32'
+            %arr_m = single(arr_n);
+            arr_m = cast_chunks(@(arr) single(arr), 'single');
+        case 'int32'
+            %arr_m = int32(arr_n);
+            arr_m = cast_chunks(@(arr) int32(arr), 'int32');
+        case 'int64'
+            %arr_m = int64(arr_n);
+            arr_m = cast_chunks(@(arr) int64(arr), 'int64');
+        case 'uint32'
+            %arr_m = uint32(arr_n);
+            arr_m = cast_chunks(@(arr) uint32(arr), 'uint32');
+        case 'uint64'
+            %arr_m = uint64(arr_n);
+            arr_m = cast_chunks(@(arr) uint64(arr), 'uint64');
+        case 'char'
+            arr_m = char(arr_n);
+        case 'bytes'
+            arr_m = native2unicode(uint8(arr_n), 'UTF-8');
+        case 'bool'
+            arr_m = logical(arr_n);
+        otherwise
+            %arr_m = arr_n;  % i.e. no idea what it is
+            error("Unknown type");
+    end
+
+    function arr_m = cast_chunks(f_cast, type)
+        if strcmpi(type,'double') || strcmpi(type, 'int64') || strcmpi(type, 'uint64')
+            b = 8;
+        else
+            b = 4;
         end
-    catch
-        arr_m = arr_n;
+        
+        sz = double(arr_n.shape);
+
+        n_chunk = 1024^3/b;  % 1GB worth of elems
+        if n_chunk < prod(sz(1:2))
+            warning("n_chunk is smaller than one timestep's data - *=2'ing until one timestep fits");
+            while n_chunk < prod(sz(1:2))
+                n_chunk = n_chunk * 2;
+                if n_chunk > 8*1024^3
+                    error("n_chunk is too big - this may overflow memory, and likely indicates a runtime error - there's no way a timestep is this big");
+                end
+            end
+        end
+        ts_chunk = floor(n_chunk / prod(sz(1:2)));
+        
+        arr_m = zeros(sz, type);
+
+        for ch_str = 1:ts_chunk:sz(3)
+            ch_end = min(ch_str+ts_chunk-1, sz(3));
+            slc = py.dataman_client.get_array_slice(arr_n, ch_str-1, ch_end, 2);
+            arr_m(:,:,ch_str:ch_end) = f_cast(slc);
+        end
     end
 end  % end function

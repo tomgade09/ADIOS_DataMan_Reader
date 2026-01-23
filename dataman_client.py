@@ -34,7 +34,7 @@ DATAMAN_BUFSIZE = 1024_000_000
 DEBUG = False
 PERF = False
 
-VERSION = "2.5"    # Need a way to check versions - since server functions are imported
+VERSION = "2.5.1"    # Need a way to check versions - since server functions are imported
 #GIT_HASH = subprocess.check_output(['git', 'rev-parse', '--short', 'HEAD']).decode('ascii').strip()
 
 log = ADIOSDataManLog(time.time(), "ADIOS2 DataMan Client", DEBUG, PERF)
@@ -389,6 +389,17 @@ def set_dataman_bufsize(server_host: str, bufsize: int, timeout: float = DEFAULT
 
 def get_filename_from_int_list(prefix: str, int_list: list, postfix: str) -> list:
     return [(prefix + f"{n:05d}" + postfix) for n in int_list]
+
+def get_array_slice(arr: np.ndarray, start: int, stop: int, axis=2):
+    if start is None:
+        start = 0
+    if stop is None:
+        stop = arr.shape[axis]
+
+    s = [slice(None)] * arr.ndim
+    s[axis] = slice(start, stop)
+
+    return arr[tuple(s)]
 
 
 # For debugging, remove later
